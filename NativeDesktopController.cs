@@ -399,6 +399,34 @@ namespace TopBarAdaptiveColor
             return primaryPid;
         }
 
+        internal static bool TryExitDesktopHostNow()
+        {
+            try
+            {
+                List<IntPtr> hideWindows = FindAllHonorDesktopHideWindows();
+                if (hideWindows.Count == 0)
+                {
+                    return false;
+                }
+
+                bool postedAny = false;
+                foreach (IntPtr hwnd in hideWindows)
+                {
+                    _ = GetWindowThreadProcessId(hwnd, out uint pid);
+                    bool posted = PostMessageW(hwnd, WmClose, IntPtr.Zero, IntPtr.Zero);
+                    postedAny |= posted;
+                    DiagnosticLog.Info(
+                        $"NativeDesktopController: exit fallback posted WM_CLOSE to HonorDesktop_HideWnd (hwnd=0x{hwnd.ToInt64():X}, pid={pid}, ok={posted}).");
+                }
+                return postedAny;
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"NativeDesktopController: TryExitDesktopHostNow failed: {ex.Message}");
+                return false;
+            }
+        }
+
         private static void CleanupOrphanedMenuHost(ManualResetEvent stopEvt)
         {
             if (FindFirstProcessId(DesktopHostProcessName) != 0)

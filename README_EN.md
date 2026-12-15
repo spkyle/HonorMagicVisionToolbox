@@ -1,5 +1,7 @@
 # Magic Vision Toolbox (HonorMagicVisionToolbox)
 
+[简体中文](README.md) | **English**
+
 > **Compatibility notice: v1.1.0 supports Magic Vision 10.0.0.63 (C233HONORSP3, .NET 8) only. For older Magic Vision versions, please continue using v1.0.2.**
 
 A runtime enhancement toolbox for HONOR Magic Vision on HONOR laptops. It provides feature enhancements and interface fixes for the top status bar, bottom Dock, Control Center, Notification Center, and force touchpad.
@@ -43,6 +45,7 @@ The settings page has **13 toggles** in five groups: Desktop, Top Status Bar, Bo
    - **Top bar appearance fixes**: adaptive color sampled asynchronously in the background with window-handle caching, ITU-R BT.709 contrast adjustment for text and SVG icons, and screen-recorder overlay filtering. Also covers the maximize seam fix and keeps top bar popups inside the monitor.
    - **Top bar interaction enhancements**: drag the blank top bar area over `6 DIP` to restore and move a maximized window, double-click to maximize or restore, drag hidden tray icons out of `^` to pin them or drag them back, and get native tray menus on right-click. High-integrity windows are restored via `WM_SYSCOMMAND`.
    - **Mirror unread alerts to Notification Center** (separate toggle): turns unread alerts from WeChat, Feishu, DingTalk, QQ, and similar apps into cards in Notification Center. The bell turns red (`#ED3D37`) and gives a small shake about every 2 seconds. Clicking a card brings the original app window to the foreground, including WeChat 4.x minimized to tray.
+   - **"Exit Magic Vision" menu fallback**: when the official exit target process is not running, closes the HONOR desktop, gracefully stops the top bar and Dock, and restores the native Windows desktop and system taskbar. The original behavior is preserved when the official exit path is available.
 
 ### 3. Bottom Dock
 3. **Disable bottom Dock** (off by default)  

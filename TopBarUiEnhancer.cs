@@ -48,6 +48,9 @@ namespace TopBarAdaptiveColor
         private readonly System.Windows.Controls.Primitives.Popup? _honorPopup;
         private readonly FrameworkElement? _honorPopupRoot;
         private readonly ItemsControl? _honorMenuItemsControl;
+        private readonly List<Button> _honorExitButtons = new();
+        private readonly HashSet<Button> _honorExitButtonSet = new();
+        private EventHandler? _honorPopupOpenedHandler;
         private readonly FrameworkElement? _notificationIcon;
         private readonly ItemsControl? _statusItemsControl;
         private readonly DependencyPropertyDescriptor? _notifSourceDescriptor;
@@ -100,6 +103,12 @@ namespace TopBarAdaptiveColor
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowW(string? lpClassName, string? lpWindowName);
+
+        private const string MagicVisualsClassName = "MagicVisuals_ClassName";
+        private const string MagicVisualsWindowName = "MagicVisuals_WindowName";
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint RegisterWindowMessageW(string lpString);
@@ -160,6 +169,11 @@ namespace TopBarAdaptiveColor
             _notificationButton = t.GetField("NotificationButton", flags)?.GetValue(topBarWindow) as Button;
             _honorButton = t.GetField("HonorButton", flags)?.GetValue(topBarWindow) as System.Windows.Controls.Primitives.ToggleButton;
             _honorPopup = t.GetField("HonorPopup", flags)?.GetValue(topBarWindow) as System.Windows.Controls.Primitives.Popup;
+            if (_honorPopup != null)
+            {
+                _honorPopupOpenedHandler = OnHonorPopupOpened;
+                _honorPopup.Opened += _honorPopupOpenedHandler;
+            }
             _honorPopupRoot = t.GetField("HonorPopupRoot", flags)?.GetValue(topBarWindow) as FrameworkElement;
             _honorMenuItemsControl = t.GetField("HonorMenuItemsControl", flags)?.GetValue(topBarWindow) as ItemsControl;
             _notificationIcon = t.GetField("NotificationIcon", flags)?.GetValue(topBarWindow) as FrameworkElement;
@@ -271,6 +285,7 @@ namespace TopBarAdaptiveColor
             }
 
             ApplyControlCenterClickMode();
+            HookHonorExitMenuItem();
             ProbePerfModeHost();
             _trayRelay = new StatusNotificationTrayRelay(topBarWindow);
             _bridgeCoordinator = new StatusNotificationBridgeCoordinator(
@@ -513,15 +528,199 @@ namespace TopBarAdaptiveColor
             }
         }
 
+        private void OnHonorPopupOpened(object? sender, EventArgs e)
+        {
+            if (!_disposed)
+            {
+                HookHonorExitMenuItem();
+            }
+        }
+
         private void OnHonorButtonChecked(object sender, RoutedEventArgs e)
         {
-            if (_disposed || !AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+            if (_disposed)
+            {
+                return;
+            }
+
+            HookHonorExitMenuItem();
+            if (!AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
             {
                 return;
             }
 
             ApplyHonorMenuItemPress();
             QueueHonorMenuItemPress();
+        }
+
+        private void HookHonorExitMenuItem()
+        {
+            DependencyObject? root = (DependencyObject?)_honorMenuItemsControl ?? _honorPopupRoot;
+            if (root == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var stack = new Stack<DependencyObject>();
+                stack.Push(root);
+                while (stack.Count > 0)
+                {
+                    DependencyObject current = stack.Pop();
+                    if (current is Button button &&
+                        !_honorExitButtonSet.Contains(button) &&
+                        IsHonorExitMenuItem(button))
+                    {
+                        _honorExitButtonSet.Add(button);
+                        _honorExitButtons.Add(button);
+                        button.Click += OnHonorExitMenuItemClick;
+                    }
+
+                    int count = 0;
+                    try
+                    {
+                        count = VisualTreeHelper.GetChildrenCount(current);
+                    }
+                    catch
+                    {
+                        count = 0;
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        DependencyObject child = VisualTreeHelper.GetChild(current, i);
+                        if (child != null)
+                        {
+                            stack.Push(child);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"HookHonorExitMenuItem failed: {ex.Message}");
+            }
+        }
+
+        private static bool IsHonorExitMenuItem(Button button)
+        {
+            try
+            {
+                if (button.Tag is string itemId &&
+                    string.Equals(itemId, "exit", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (button.Content is string contentText && ContainsExitLabel(contentText))
+                {
+                    return true;
+                }
+
+                if (button.Content is DependencyObject content)
+                {
+                    var stack = new Stack<DependencyObject>();
+                    stack.Push(content);
+                    while (stack.Count > 0)
+                    {
+                        DependencyObject current = stack.Pop();
+                        if (current is TextBlock textBlock && ContainsExitLabel(textBlock.Text))
+                        {
+                            return true;
+                        }
+
+                        int count = 0;
+                        try
+                        {
+                            count = VisualTreeHelper.GetChildrenCount(current);
+                        }
+                        catch
+                        {
+                            count = 0;
+                        }
+                        for (int i = 0; i < count; i++)
+                        {
+                            DependencyObject child = VisualTreeHelper.GetChild(current, i);
+                            if (child != null)
+                            {
+                                stack.Push(child);
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
+        private static bool ContainsExitLabel(string? text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            return text!.IndexOf("退出", StringComparison.Ordinal) >= 0 ||
+                   text.IndexOf("Exit Magic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   string.Equals(text.Trim(), "Exit", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void OnHonorExitMenuItemClick(object? sender, RoutedEventArgs e)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            try
+            {
+                if (FindWindowW(MagicVisualsClassName, MagicVisualsWindowName) != IntPtr.Zero)
+                {
+                    return;
+                }
+
+                DiagnosticLog.Info("Honor menu exit fallback: MagicVisuals window not found; exiting to Windows desktop.");
+                NativeDesktopController.TryExitDesktopHostNow();
+                StopTaskbarUiForExitFallback();
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"Honor menu exit fallback failed: {ex.Message}");
+            }
+        }
+
+        private static void StopTaskbarUiForExitFallback()
+        {
+            string? exePath = null;
+            try
+            {
+                exePath = Process.GetCurrentProcess().MainModule?.FileName;
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrEmpty(exePath))
+            {
+                exePath = Path.Combine(AppContext.BaseDirectory, "magictaskbar-ui.exe");
+            }
+            if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
+            {
+                DiagnosticLog.Warn("Honor menu exit fallback: magictaskbar-ui.exe path not found.");
+                return;
+            }
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = "stop",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            DiagnosticLog.Info("Honor menu exit fallback: sent stop command to magictaskbar-ui.");
         }
 
         private void QueueHonorMenuItemPress()
@@ -1325,6 +1524,24 @@ namespace TopBarAdaptiveColor
                 _controlCenterButton.MouseEnter -= _preArmMouseEnterHandler;
             }
             _window.PreviewMouseMove -= OnTopBarPreviewMouseMove;
+
+            if (_honorPopup != null && _honorPopupOpenedHandler != null)
+            {
+                _honorPopup.Opened -= _honorPopupOpenedHandler;
+                _honorPopupOpenedHandler = null;
+            }
+            foreach (Button exitButton in _honorExitButtons)
+            {
+                try
+                {
+                    exitButton.Click -= OnHonorExitMenuItemClick;
+                }
+                catch
+                {
+                }
+            }
+            _honorExitButtons.Clear();
+            _honorExitButtonSet.Clear();
 
             if (_honorButtonHooked && _honorButton != null)
             {
