@@ -57,6 +57,19 @@ namespace TopBarAdaptiveColor
 
         // Cached SettingsStateService so Settings can always reopen even when all TopBarWindows are closed
         private static object? _cachedSettingsStateService;
+        private static object? _cachedHonorMenuService;
+        private static DispatcherTimer? _settingsPrewarmTimer;
+        private static bool _isPrewarmingSettings;
+        private static bool _prewarmSavedShowInTaskbar;
+        private static bool _prewarmSavedShowActivated;
+        private static double _prewarmSavedSettingsLeft;
+        private static double _prewarmSavedSettingsTop;
+        private static WindowStartupLocation _prewarmSavedSettingsStartupLocation;
+        private static bool _prewarmHasSavedSettingsBounds;
+        private static bool _prewarmSettingsPrecreated;
+        private static bool _isPrewarmingHonorPopupWindow;
+        private static bool _honorPopupPrewarmAttempted;
+        private static bool _topBarWindowPrewarmTriggered;
 
         // Lightweight native tray icon shown ONLY while TopBar is disabled
         private static ToolboxHelperTrayIcon? _helperTrayIcon;
@@ -110,11 +123,473 @@ namespace TopBarAdaptiveColor
             DiagnosticLog.Info(
                 $"MagicComponentController initialized (disableTopBar={disableTopBar}, disableDock={disableDock}, " +
                 $"reconcileTopBar={_reconcileTopBarMethod != null}, reconcileDock={_reconcileDockMethod != null}).");
+
+            ScheduleSettingsPrewarm();
+        }
+
+        internal static void OnTopBarWindowAttached(Window topBarWindow)
+        {
+            if (topBarWindow == null || _topBarWindowPrewarmTriggered)
+            {
+                return;
+            }
+
+            _topBarWindowPrewarmTriggered = true;
+            try
+            {
+                CaptureSettingsServiceFromWindow(topBarWindow);
+                if (!AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+                {
+                    return;
+                }
+
+                DateTime start = DateTime.UtcNow;
+                PrewarmSettingsWindowOnUi();
+                PrewarmHonorPopupOnUi(topBarWindow);
+                try
+                {
+                    topBarWindow.Dispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
+                }
+                catch
+                {
+                }
+                DiagnosticLog.Info($"MagicComponentController: synchronous startup prewarm finished in {(DateTime.UtcNow - start).TotalMilliseconds:F1}ms.");
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"OnTopBarWindowAttached prewarm failed: {ex.Message}");
+            }
+        }
+
+        internal static bool IsPrewarmingSettingsWindow => _isPrewarmingSettings;
+
+        internal static bool IsPrewarmingHonorPopup => _isPrewarmingHonorPopupWindow;
+
+        public static void OnPrewarmSettingsWindowLoaded(Window settingsWindow)
+        {
+            if (!_isPrewarmingSettings || settingsWindow == null)
+            {
+                return;
+            }
+
+            bool precreated = _prewarmSettingsPrecreated;
+            try
+            {
+                if (!precreated)
+                {
+                    _prewarmSavedShowInTaskbar = settingsWindow.ShowInTaskbar;
+                    _prewarmSavedShowActivated = settingsWindow.ShowActivated;
+                    _prewarmSavedSettingsLeft = settingsWindow.Left;
+                    _prewarmSavedSettingsTop = settingsWindow.Top;
+                    _prewarmSavedSettingsStartupLocation = settingsWindow.WindowStartupLocation;
+                    _prewarmHasSavedSettingsBounds = true;
+                    settingsWindow.Opacity = 0.0;
+                    settingsWindow.ShowInTaskbar = false;
+                    settingsWindow.ShowActivated = false;
+                    MoveWindowOffAllMonitors(settingsWindow);
+                }
+            }
+            catch
+            {
+            }
+
+            settingsWindow.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+            {
+                try
+                {
+                    settingsWindow.Hide();
+                    settingsWindow.Opacity = 1.0;
+                    settingsWindow.ShowInTaskbar = _prewarmSavedShowInTaskbar;
+                    settingsWindow.ShowActivated = _prewarmSavedShowActivated;
+                    if (precreated)
+                    {
+                        double width = settingsWindow.ActualWidth > 1.0
+                            ? settingsWindow.ActualWidth
+                            : (!double.IsNaN(settingsWindow.Width) && settingsWindow.Width > 1.0 ? settingsWindow.Width : 800.0);
+                        double height = settingsWindow.ActualHeight > 1.0
+                            ? settingsWindow.ActualHeight
+                            : (!double.IsNaN(settingsWindow.Height) && settingsWindow.Height > 1.0 ? settingsWindow.Height : 500.0);
+                        settingsWindow.WindowStartupLocation = WindowStartupLocation.Manual;
+                        settingsWindow.Left = Math.Max(0.0, (SystemParameters.PrimaryScreenWidth - width) / 2.0);
+                        settingsWindow.Top = Math.Max(0.0, (SystemParameters.PrimaryScreenHeight - height) / 2.0);
+                        _prewarmSettingsPrecreated = false;
+                    }
+                    else if (_prewarmHasSavedSettingsBounds)
+                    {
+                        if (!double.IsNaN(_prewarmSavedSettingsLeft) && !double.IsInfinity(_prewarmSavedSettingsLeft))
+                        {
+                            settingsWindow.Left = _prewarmSavedSettingsLeft;
+                        }
+                        if (!double.IsNaN(_prewarmSavedSettingsTop) && !double.IsInfinity(_prewarmSavedSettingsTop))
+                        {
+                            settingsWindow.Top = _prewarmSavedSettingsTop;
+                        }
+                        settingsWindow.WindowStartupLocation = _prewarmSavedSettingsStartupLocation;
+                        _prewarmHasSavedSettingsBounds = false;
+                    }
+                    DiagnosticLog.Info("MagicComponentController: prewarmed TopBarSettingsWindow hidden for fast first open.");
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    _isPrewarmingSettings = false;
+                }
+            }));
+        }
+
+        private static void MoveWindowOffAllMonitors(Window window)
+        {
+            double width = window.ActualWidth > 0.0
+                ? window.ActualWidth
+                : (double.IsNaN(window.Width) ? 0.0 : window.Width);
+            double height = window.ActualHeight > 0.0
+                ? window.ActualHeight
+                : (double.IsNaN(window.Height) ? 0.0 : window.Height);
+            double margin = Math.Max(4000.0, Math.Max(width, height) + 256.0);
+            window.WindowStartupLocation = WindowStartupLocation.Manual;
+            window.Left = SystemParameters.VirtualScreenLeft - margin;
+            window.Top = SystemParameters.VirtualScreenTop - margin;
+        }
+
+        private static void ScheduleSettingsPrewarm()
+        {
+            try
+            {
+                if (!AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+                {
+                    return;
+                }
+
+                Dispatcher? dispatcher = _uiDispatcher ?? Application.Current?.Dispatcher;
+                if (dispatcher == null)
+                {
+                    return;
+                }
+
+                _settingsPrewarmTimer = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
+                {
+                    Interval = TimeSpan.FromMilliseconds(2600)
+                };
+                _settingsPrewarmTimer.Tick += OnSettingsPrewarmTimerTick;
+                _settingsPrewarmTimer.Start();
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"ScheduleSettingsPrewarm failed: {ex.Message}");
+            }
+        }
+
+        private static void OnSettingsPrewarmTimerTick(object? sender, EventArgs e)
+        {
+            if (_settingsPrewarmTimer != null)
+            {
+                _settingsPrewarmTimer.Stop();
+                _settingsPrewarmTimer.Tick -= OnSettingsPrewarmTimerTick;
+                _settingsPrewarmTimer = null;
+            }
+            PrewarmSettingsWindowOnUi();
+            Dispatcher? dispatcher = _uiDispatcher ?? Application.Current?.Dispatcher;
+            if (dispatcher != null)
+            {
+                dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => PrewarmHonorPopupOnUi()));
+            }
+        }
+
+        private static void PrewarmHonorPopupOnUi(Window? explicitTopBarWindow = null)
+        {
+            if (_honorPopupPrewarmAttempted || !AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+            {
+                return;
+            }
+
+            _honorPopupPrewarmAttempted = true;
+            try
+            {
+                Application? app = _hostApp ?? Application.Current;
+                Window? topBarWindow = explicitTopBarWindow;
+                if (topBarWindow == null && app != null)
+                {
+                    foreach (Window w in app.Windows)
+                    {
+                        if (string.Equals(w.GetType().FullName, TopBarWindowTypeName, StringComparison.Ordinal))
+                        {
+                            topBarWindow = w;
+                            break;
+                        }
+                    }
+                }
+
+                if (topBarWindow == null)
+                {
+                    _honorPopupPrewarmAttempted = false;
+                    return;
+                }
+
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                Type t = topBarWindow.GetType();
+                FieldInfo? popupField = t.GetField("_honorAcrylicPopupWindow", flags);
+                object? popupWindow = popupField?.GetValue(topBarWindow);
+                DateTime start = DateTime.UtcNow;
+                if (popupWindow == null)
+                {
+                    MethodInfo? ensureMethod = t.GetMethod("EnsureHonorAcrylicPopupWindow", flags);
+                    if (ensureMethod == null)
+                    {
+                        return;
+                    }
+                    ensureMethod.Invoke(topBarWindow, null);
+                    popupWindow = popupField?.GetValue(topBarWindow);
+                }
+
+                if (popupWindow == null)
+                {
+                    return;
+                }
+
+                MethodInfo? prewarmMethod = popupWindow.GetType().GetMethod("PrewarmBackdrop", flags);
+                if (prewarmMethod == null)
+                {
+                    return;
+                }
+
+                prewarmMethod.Invoke(popupWindow, null);
+                DiagnosticLog.Info($"MagicComponentController: prewarmed Honor popup backdrop in {(DateTime.UtcNow - start).TotalMilliseconds:F1}ms.");
+
+                if (popupWindow is Window honorPopupWindow && !honorPopupWindow.IsVisible)
+                {
+                    honorPopupWindow.Opacity = 0.0;
+                    MoveWindowOffAllMonitors(honorPopupWindow);
+                    honorPopupWindow.ShowActivated = false;
+                    honorPopupWindow.ShowInTaskbar = false;
+                    _isPrewarmingHonorPopupWindow = true;
+                    try
+                    {
+                        honorPopupWindow.Show();
+                        honorPopupWindow.UpdateLayout();
+                    }
+                    catch
+                    {
+                        _isPrewarmingHonorPopupWindow = false;
+                        throw;
+                    }
+                    honorPopupWindow.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+                    {
+                        try
+                        {
+                            honorPopupWindow.Hide();
+                            honorPopupWindow.Opacity = 1.0;
+                            DiagnosticLog.Info("MagicComponentController: prewarmed Honor popup window hidden for fast first open.");
+                        }
+                        catch
+                        {
+                        }
+                        finally
+                        {
+                            _isPrewarmingHonorPopupWindow = false;
+                        }
+                    }));
+                }
+            }
+            catch (Exception ex)
+            {
+                _honorPopupPrewarmAttempted = false;
+                DiagnosticLog.Warn($"PrewarmHonorPopupOnUi failed: {ex.Message}");
+            }
+        }
+
+        private static void PrewarmSettingsWindowOnUi()
+        {
+            if (_isPrewarmingSettings || !AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+            {
+                return;
+            }
+
+            try
+            {
+                Application? app = _hostApp ?? Application.Current;
+                if (app == null)
+                {
+                    return;
+                }
+
+                foreach (Window w in app.Windows)
+                {
+                    if (string.Equals(w.GetType().FullName, TopBarSettingsWindowTypeName, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                }
+
+                object? menuSvc = _cachedHonorMenuService;
+                if (menuSvc == null)
+                {
+                    foreach (Window w in app.Windows)
+                    {
+                        if (string.Equals(w.GetType().FullName, TopBarWindowTypeName, StringComparison.Ordinal))
+                        {
+                            CaptureSettingsServiceFromWindow(w);
+                            menuSvc = _cachedHonorMenuService;
+                            if (menuSvc != null)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (menuSvc == null)
+                {
+                    return;
+                }
+
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+
+                Type serviceType = menuSvc.GetType();
+                Type? settingsType = serviceType.Assembly.GetType(TopBarSettingsWindowTypeName, false);
+                FieldInfo? settingsRefField = serviceType.GetField(
+                    "s_settingsWindowRef",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                if (settingsType != null &&
+                    settingsRefField != null &&
+                    typeof(Window).IsAssignableFrom(settingsType))
+                {
+                    Window? prewarmWindow = null;
+                    object? weakRef = null;
+                    try
+                    {
+                        prewarmWindow = Activator.CreateInstance(
+                            settingsType,
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                            null,
+                            Array.Empty<object>(),
+                            null) as Window;
+                        if (prewarmWindow != null)
+                        {
+                            weakRef = Activator.CreateInstance(
+                                settingsRefField.FieldType,
+                                new object[] { prewarmWindow });
+                            settingsRefField.SetValue(null, weakRef);
+                            FieldInfo capturedField = settingsRefField;
+                            object capturedWeak = weakRef!;
+                            prewarmWindow.Closed += (_, _) =>
+                            {
+                                try
+                                {
+                                    if (ReferenceEquals(capturedField.GetValue(null), capturedWeak))
+                                    {
+                                        capturedField.SetValue(null, null);
+                                    }
+                                }
+                                catch
+                                {
+                                }
+                            };
+
+                            _prewarmSavedShowInTaskbar = prewarmWindow.ShowInTaskbar;
+                            _prewarmSavedShowActivated = prewarmWindow.ShowActivated;
+                            _prewarmSettingsPrecreated = true;
+                            _isPrewarmingSettings = true;
+                            prewarmWindow.Opacity = 0.0;
+                            prewarmWindow.ShowInTaskbar = false;
+                            prewarmWindow.ShowActivated = false;
+                            MoveWindowOffAllMonitors(prewarmWindow);
+
+                            DateTime precreateStart = DateTime.UtcNow;
+                            prewarmWindow.Show();
+                            prewarmWindow.UpdateLayout();
+                            DiagnosticLog.Info($"MagicComponentController: settings prewarm created window in {(DateTime.UtcNow - precreateStart).TotalMilliseconds:F1}ms.");
+                            return;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _isPrewarmingSettings = false;
+                        _prewarmSettingsPrecreated = false;
+                        try
+                        {
+                            if (weakRef != null && ReferenceEquals(settingsRefField.GetValue(null), weakRef))
+                            {
+                                settingsRefField.SetValue(null, null);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                        try
+                        {
+                            prewarmWindow?.Close();
+                        }
+                        catch
+                        {
+                        }
+                        DiagnosticLog.Warn($"Settings prewarm precreate failed, falling back to ShowSettingsWindow: {ex.Message}");
+                    }
+                }
+
+                MethodInfo? showMethod = null;
+                object?[] invokeArgs = Array.Empty<object?>();
+                var candidateInfo = new StringBuilder();
+                foreach (MethodInfo m in menuSvc.GetType().GetMethods(flags))
+                {
+                    if (!string.Equals(m.Name, "ShowSettingsWindow", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    ParameterInfo[] ps = m.GetParameters();
+                    candidateInfo.Append("(");
+                    for (int i = 0; i < ps.Length; i++)
+                    {
+                        if (i > 0)
+                        {
+                            candidateInfo.Append(",");
+                        }
+                        candidateInfo.Append(ps[i].ParameterType.Name);
+                    }
+                    candidateInfo.Append(")");
+
+                    if (showMethod == null)
+                    {
+                        if (ps.Length == 0)
+                        {
+                            showMethod = m;
+                            invokeArgs = Array.Empty<object?>();
+                        }
+                        else if (ps.Length == 1 && (ps[0].ParameterType.IsEnum || ps[0].HasDefaultValue))
+                        {
+                            showMethod = m;
+                            object? arg = ps[0].HasDefaultValue
+                                ? ps[0].DefaultValue
+                                : (ps[0].ParameterType.IsEnum
+                                    ? Enum.ToObject(ps[0].ParameterType, 0)
+                                    : Activator.CreateInstance(ps[0].ParameterType));
+                            invokeArgs = new object?[] { arg };
+                        }
+                    }
+                }
+                if (showMethod == null)
+                {
+                    DiagnosticLog.Warn("Settings prewarm skipped: ShowSettingsWindow not found; candidates=" + candidateInfo);
+                    return;
+                }
+
+                DateTime start = DateTime.UtcNow;
+                _isPrewarmingSettings = true;
+                showMethod.Invoke(menuSvc, invokeArgs);
+                DiagnosticLog.Info($"MagicComponentController: settings prewarm created window in {(DateTime.UtcNow - start).TotalMilliseconds:F1}ms.");
+            }
+            catch (Exception ex)
+            {
+                _isPrewarmingSettings = false;
+                DiagnosticLog.Warn($"PrewarmSettingsWindowOnUi failed: {ex.Message}");
+            }
         }
 
         public static void CaptureSettingsServiceFromWindow(Window window)
         {
-            if (window == null || _cachedSettingsStateService != null)
+            if (window == null)
             {
                 return;
             }
@@ -130,15 +605,23 @@ namespace TopBarAdaptiveColor
                     object? menuSvc = t.GetField("_honorMenuService", flags)?.GetValue(window);
                     if (menuSvc != null)
                     {
-                        object? stateSvc = menuSvc.GetType().GetProperty("SettingsStateService", flags)?.GetValue(menuSvc)
-                            ?? menuSvc.GetType().GetField("_settingsStateService", flags)?.GetValue(menuSvc);
-                        if (stateSvc != null)
+                        if (_cachedHonorMenuService == null)
                         {
-                            _cachedSettingsStateService = stateSvc;
+                            _cachedHonorMenuService = menuSvc;
+                        }
+                        if (_cachedSettingsStateService == null)
+                        {
+                            object? stateSvc = menuSvc.GetType().GetProperty("SettingsStateService", flags)?.GetValue(menuSvc)
+                                ?? menuSvc.GetType().GetField("_settingsStateService", flags)?.GetValue(menuSvc);
+                            if (stateSvc != null)
+                            {
+                                _cachedSettingsStateService = stateSvc;
+                            }
                         }
                     }
                 }
-                else if (string.Equals(fullName, TopBarSettingsWindowTypeName, StringComparison.Ordinal))
+                else if (string.Equals(fullName, TopBarSettingsWindowTypeName, StringComparison.Ordinal) &&
+                         _cachedSettingsStateService == null)
                 {
                     object? stateSvc = t.GetField("_settingsService", flags)?.GetValue(window);
                     if (stateSvc != null)
@@ -577,6 +1060,7 @@ namespace TopBarAdaptiveColor
         {
             DispatchToUi(() =>
             {
+                DateTime openStart = DateTime.UtcNow;
                 try
                 {
                     Application? app = _hostApp ?? Application.Current;
@@ -610,6 +1094,7 @@ namespace TopBarAdaptiveColor
                         }
                         BringWindowToForeground(existing);
                         TopBarSettingsInjector.TrySelectToolboxTab(existing);
+                        DiagnosticLog.Info($"MagicComponentController: reopened TopBarSettingsWindow in {(DateTime.UtcNow - openStart).TotalMilliseconds:F1}ms.");
                         return;
                     }
 
@@ -656,7 +1141,7 @@ namespace TopBarAdaptiveColor
                         };
                         newSettingsWin.Show();
                         BringWindowToForeground(newSettingsWin);
-                        DiagnosticLog.Info("MagicComponentController: opened TopBarSettingsWindow from toolbox recovery entry.");
+                        DiagnosticLog.Info($"MagicComponentController: opened TopBarSettingsWindow from toolbox recovery entry in {(DateTime.UtcNow - openStart).TotalMilliseconds:F1}ms.");
                     }
                 }
                 catch (Exception ex)

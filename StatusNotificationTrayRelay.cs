@@ -272,9 +272,6 @@ namespace TopBarAdaptiveColor
             {
                 CloseTopBarPopups();
 
-                // Let WPF finish PreviewMouseRightButtonUp so the TopBar button releases cleanly
-                // before the target app displays its popup menu at the current cursor coordinates.
-                await Task.Yield();
                 if (generation != Volatile.Read(ref _relayGeneration) || _disposed)
                 {
                     return;

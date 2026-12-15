@@ -95,7 +95,7 @@ namespace TopBarAdaptiveColor
 
         internal bool ClampNow(bool syncBackdrop)
         {
-            if (_isClamping || !AdaptiveSettingsStore.IsTopBarPopupEdgeClampEnabled)
+            if (_isClamping || !AdaptiveSettingsStore.IsTopBarPopupEdgeClampEnabled || MagicComponentController.IsPrewarmingHonorPopup)
             {
                 return false;
             }

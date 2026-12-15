@@ -26,7 +26,7 @@ namespace TopBarAdaptiveColor
     ///   kernel waitable timer paced to the monitor's exact refresh rate and finally DwmFlush().
     /// - Zero CPU / zero wakeups when idle (_isRenderingActive == false).
     /// </summary>
-    internal sealed class DockHighRefreshRateEnhancer : IDisposable
+    internal sealed class DockMotionBoostEnhancer : IDisposable
     {
         private const double MinFrameIntervalFloorMs = 1.5;
         private const double MinFrameIntervalCeilingMs = 4.6; // > 4.17ms prevents NormalizeFrameEasing 0.25x clamp double-step on hover entry while staying well below 8.33ms @ 120Hz
@@ -103,7 +103,7 @@ namespace TopBarAdaptiveColor
         private double _burstUiWorkMaxMs;
         private long _lastTelemetryLogTickMs;
 
-        public DockHighRefreshRateEnhancer(Window dockWindow)
+        public DockMotionBoostEnhancer(Window dockWindow)
         {
             _dockWindow = dockWindow ?? throw new ArgumentNullException(nameof(dockWindow));
             _tickAction = OnVsyncTickOnUi;
@@ -130,7 +130,7 @@ namespace TopBarAdaptiveColor
             if (_getIsRenderingActive == null || _getCompEnabled == null || _getCompHost == null || _tryUpdateMotion == null)
             {
                 DiagnosticLog.Warn(
-                    $"DockHighRefreshRateEnhancer: missing MainWindow bindings " +
+                    $"DockMotionBoostEnhancer: missing MainWindow bindings " +
                     $"(render={_getIsRenderingActive != null}, compEn={_getCompEnabled != null}, " +
                     $"compHost={_getCompHost != null}, tryUpdate={_tryUpdateMotion != null}); inactive.");
                 return;
@@ -142,7 +142,7 @@ namespace TopBarAdaptiveColor
             _dockWindow.SizeChanged += OnDockSizeWake;
             _dockWindow.LayoutUpdated += OnDockLayoutUpdated;
             _dockWindow.Closed += OnDockClosed;
-            AdaptiveSettingsStore.DockHighRefreshRateChanged += OnSettingChanged;
+            AdaptiveSettingsStore.DockMotionBoostChanged += OnSettingChanged;
             SystemEvents.DisplaySettingsChanged += OnDisplayTopologyChanged;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
@@ -155,19 +155,19 @@ namespace TopBarAdaptiveColor
 
             _vsyncThread = new Thread(VsyncLoop)
             {
-                Name = "DockHighRefreshVsyncPump",
+                Name = "DockMotionBoostVsyncPump",
                 IsBackground = true,
                 Priority = ThreadPriority.AboveNormal
             };
             _vsyncThread.Start();
 
-            if (AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+            if (AdaptiveSettingsStore.IsDockMotionBoostEnabled)
             {
                 SignalWake();
             }
 
             DiagnosticLog.Info(
-                $"DockHighRefreshRateEnhancer attached (enabled={AdaptiveSettingsStore.IsDockHighRefreshRateEnabled}, " +
+                $"DockMotionBoostEnhancer attached (enabled={AdaptiveSettingsStore.IsDockMotionBoostEnabled}, " +
                 $"compHooked={_hookedCompositionWindow != null}, minIntervalMs={ComputeMinFrameIntervalMs():F2}).");
         }
 
@@ -246,7 +246,7 @@ namespace TopBarAdaptiveColor
             if (!_disposed)
             {
                 RefreshDockHwndSnapshot();
-                if (AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+                if (AdaptiveSettingsStore.IsDockMotionBoostEnabled)
                 {
                     SignalWake();
                 }
@@ -258,7 +258,7 @@ namespace TopBarAdaptiveColor
             if (!_disposed)
             {
                 RefreshDockHwndSnapshot();
-                if (AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+                if (AdaptiveSettingsStore.IsDockMotionBoostEnabled)
                 {
                     SignalWake();
                 }
@@ -278,7 +278,7 @@ namespace TopBarAdaptiveColor
                 TryEnsureCompositionHooks();
             }
 
-            if (AdaptiveSettingsStore.IsDockHighRefreshRateEnabled &&
+            if (AdaptiveSettingsStore.IsDockMotionBoostEnabled &&
                 _getIsRenderingActive != null &&
                 _getIsRenderingActive(_dockWindow))
             {
@@ -368,7 +368,7 @@ namespace TopBarAdaptiveColor
                 {
                     _hookedCompositionWindow = ncdw;
                     RefreshDockHwndSnapshot();
-                    DiagnosticLog.Info($"DockHighRefreshRateEnhancer hooked {hookedCount} NativeCompositionDockWindow wake events.");
+                    DiagnosticLog.Info($"DockMotionBoostEnhancer hooked {hookedCount} NativeCompositionDockWindow wake events.");
                     return true;
                 }
 
@@ -376,7 +376,7 @@ namespace TopBarAdaptiveColor
             }
             catch (Exception ex)
             {
-                DiagnosticLog.Warn($"DockHighRefreshRateEnhancer hook failed: {ex.Message}");
+                DiagnosticLog.Warn($"DockMotionBoostEnhancer hook failed: {ex.Message}");
                 return false;
             }
         }
@@ -396,7 +396,7 @@ namespace TopBarAdaptiveColor
                 paramExprs[i] = Expression.Parameter(ps[i].ParameterType, "p" + i);
             }
 
-            MethodInfo wakeMethod = typeof(DockHighRefreshRateEnhancer).GetMethod(
+            MethodInfo wakeMethod = typeof(DockMotionBoostEnhancer).GetMethod(
                 nameof(SignalWake),
                 BindingFlags.Instance | BindingFlags.NonPublic)!;
             MethodCallExpression call = Expression.Call(Expression.Constant(this), wakeMethod);
@@ -426,7 +426,7 @@ namespace TopBarAdaptiveColor
 
         private void SignalWake()
         {
-            if (!_disposed && AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+            if (!_disposed && AdaptiveSettingsStore.IsDockMotionBoostEnabled)
             {
                 try
                 {
@@ -440,7 +440,7 @@ namespace TopBarAdaptiveColor
 
         private bool ShouldPumpFastCheck()
         {
-            if (_disposed || !AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+            if (_disposed || !AdaptiveSettingsStore.IsDockMotionBoostEnabled)
             {
                 return false;
             }
@@ -484,7 +484,7 @@ namespace TopBarAdaptiveColor
                         break;
                     }
 
-                    if (!AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+                    if (!AdaptiveSettingsStore.IsDockMotionBoostEnabled)
                     {
                         _wakeEvent.Reset();
                         continue;
@@ -493,7 +493,7 @@ namespace TopBarAdaptiveColor
                     int consecutiveIdleFlushes = 0;
                     nextTimerDeadlineMs = 0;
 
-                    while (!_disposed && AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+                    while (!_disposed && AdaptiveSettingsStore.IsDockMotionBoostEnabled)
                     {
                         if (!ShouldPumpFastCheck())
                         {
@@ -550,7 +550,7 @@ namespace TopBarAdaptiveColor
                                 {
                                     loggedInitialPacer = true;
                                     DiagnosticLog.Info(
-                                        $"DockHighRefreshRateEnhancer pacer active: DXGI-VBlank (output='{matchedDevice}', monitor={hz}Hz).");
+                                        $"DockMotionBoostEnhancer pacer active: DXGI-VBlank (output='{matchedDevice}', monitor={hz}Hz).");
                                 }
                             }
                             else if (hHighResTimer != IntPtr.Zero)
@@ -560,7 +560,7 @@ namespace TopBarAdaptiveColor
                                 {
                                     loggedInitialPacer = true;
                                     DiagnosticLog.Info(
-                                        $"DockHighRefreshRateEnhancer pacer active: HighResTimer (monitor={hz}Hz).");
+                                        $"DockMotionBoostEnhancer pacer active: HighResTimer (monitor={hz}Hz).");
                                 }
                             }
                             else
@@ -570,7 +570,7 @@ namespace TopBarAdaptiveColor
                                 {
                                     loggedInitialPacer = true;
                                     DiagnosticLog.Info(
-                                        $"DockHighRefreshRateEnhancer pacer active: DwmFlush fallback (monitor={hz}Hz).");
+                                        $"DockMotionBoostEnhancer pacer active: DwmFlush fallback (monitor={hz}Hz).");
                                 }
                             }
                         }
@@ -592,7 +592,7 @@ namespace TopBarAdaptiveColor
                                     {
                                         // Virtual/RDP display adapter returned without blocking; switch to HighResTimer cleanly.
                                         DiagnosticLog.Warn(
-                                            $"DockHighRefreshRateEnhancer: DXGI WaitForVBlank non-blocking ({waitMs:F2}ms); switching to fallback.");
+                                            $"DockMotionBoostEnhancer: DXGI WaitForVBlank non-blocking ({waitMs:F2}ms); switching to fallback.");
                                         ReleaseDxgiOutput(ref dxgiOutput, ref waitForVBlank, ref releaseOutput);
                                         dxgiDisabledUntilTickMs = Environment.TickCount64 + DxgiRetryBackoffMs;
                                         _activePacerSource = hHighResTimer != IntPtr.Zero ? "HighResTimer" : "DwmFlush";
@@ -656,7 +656,7 @@ namespace TopBarAdaptiveColor
                             }
                         }
 
-                        if (_disposed || !AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+                        if (_disposed || !AdaptiveSettingsStore.IsDockMotionBoostEnabled)
                         {
                             break;
                         }
@@ -692,7 +692,7 @@ namespace TopBarAdaptiveColor
             }
             catch (Exception ex)
             {
-                DiagnosticLog.Warn($"DockHighRefreshRateEnhancer VSync thread exited: {ex.Message}");
+                DiagnosticLog.Warn($"DockMotionBoostEnhancer VSync thread exited: {ex.Message}");
             }
             finally
             {
@@ -709,7 +709,7 @@ namespace TopBarAdaptiveColor
         {
             Interlocked.Exchange(ref _frameDispatchPending, 0);
 
-            if (_disposed || !AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+            if (_disposed || !AdaptiveSettingsStore.IsDockMotionBoostEnabled)
             {
                 return;
             }
@@ -762,7 +762,7 @@ namespace TopBarAdaptiveColor
             }
             catch (Exception ex)
             {
-                DiagnosticLog.Warn($"DockHighRefreshRateEnhancer UI tick failed: {ex.Message}");
+                DiagnosticLog.Warn($"DockMotionBoostEnhancer UI tick failed: {ex.Message}");
             }
         }
 
@@ -872,7 +872,7 @@ namespace TopBarAdaptiveColor
             }
 
             DiagnosticLog.Info(
-                $"DockHighRefreshRateEnhancer burst (pacer={_activePacerSource}, monitor={Volatile.Read(ref _activeRefreshHz)}Hz): " +
+                $"DockMotionBoostEnhancer burst (pacer={_activePacerSource}, monitor={Volatile.Read(ref _activeRefreshHz)}Hz): " +
                 $"frames={updated} ({fps:F1} fps over {elapsedMs:F0}ms), " +
                 $"dtMs[p50={p50:F2}, p95={p95:F2}, max={maxDt:F2}], " +
                 $"uiMs[avg={uiAvg:F2}, max={uiMax:F2}], skipped={skipped}.");
@@ -1234,7 +1234,7 @@ namespace TopBarAdaptiveColor
             }
 
             _disposed = true;
-            AdaptiveSettingsStore.DockHighRefreshRateChanged -= OnSettingChanged;
+            AdaptiveSettingsStore.DockMotionBoostChanged -= OnSettingChanged;
             SystemEvents.DisplaySettingsChanged -= OnDisplayTopologyChanged;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
 

@@ -35,14 +35,18 @@ namespace TopBarAdaptiveColor
             {
                 if (Hosts.TryGetValue(settingsWindow, out var existingHost))
                 {
+                    DateTime syncStart = DateTime.UtcNow;
                     existingHost.SyncTogglesFromStore();
+                    DiagnosticLog.Info($"TopBarSettingsInjector: sync existing host in {(DateTime.UtcNow - syncStart).TotalMilliseconds:F1}ms.");
                     return;
                 }
 
+                DateTime attachStart = DateTime.UtcNow;
                 var host = SettingsToolboxHost.TryAttach(settingsWindow);
                 if (host != null)
                 {
                     Hosts.Add(settingsWindow, host);
+                    DiagnosticLog.Info($"TopBarSettingsInjector: attach total {(DateTime.UtcNow - attachStart).TotalMilliseconds:F1}ms.");
                 }
             }
             catch (Exception ex)
@@ -79,12 +83,14 @@ namespace TopBarAdaptiveColor
             private readonly ScrollViewer _toolboxPanel;
             private readonly CheckBox _masterToggle;
             private readonly TextBlock _masterStateLabel;
-            private readonly bool _isChinese;
+            private readonly Action<bool> _updateLanguageVisuals;
+            private readonly List<Action<bool>> _localizers = new();
+            private bool _isChinese;
             private readonly List<FrameworkElement> _masterControlledContainers = new();
             private readonly Dictionary<string, CheckBox> _toggleControls = new(StringComparer.Ordinal);
             private readonly List<(IReadOnlyList<string>? Parents, IReadOnlyList<string>? DisabledWhen, FrameworkElement Row, CheckBox? Toggle)> _dependentRows = new();
             private readonly List<FrameworkElement> _nativePanels = new();
-            private readonly MethodInfo? _showTabMethod;
+            private readonly MethodInfo? _applyCurrentTabButtonStateMethod;
             private readonly FieldInfo? _selectedTabBgField;
             private readonly FieldInfo? _currentTabField;
 
@@ -99,7 +105,8 @@ namespace TopBarAdaptiveColor
                 CheckBox masterToggle,
                 TextBlock masterStateLabel,
                 bool isChinese,
-                MethodInfo? showTabMethod,
+                Action<bool> updateLanguageVisuals,
+                MethodInfo? applyCurrentTabButtonStateMethod,
                 FieldInfo? selectedTabBgField,
                 FieldInfo? currentTabField)
             {
@@ -110,7 +117,8 @@ namespace TopBarAdaptiveColor
                 _masterToggle = masterToggle;
                 _masterStateLabel = masterStateLabel;
                 _isChinese = isChinese;
-                _showTabMethod = showTabMethod;
+                _updateLanguageVisuals = updateLanguageVisuals;
+                _applyCurrentTabButtonStateMethod = applyCurrentTabButtonStateMethod;
                 _selectedTabBgField = selectedTabBgField;
                 _currentTabField = currentTabField;
             }
@@ -143,12 +151,13 @@ namespace TopBarAdaptiveColor
                     return null;
                 }
 
-                bool isChinese = DetectChineseLanguage(settingsWindow, t, flags);
+                bool isChinese = AdaptiveSettingsStore.UiLanguageIsChinese ?? DetectChineseLanguage(settingsWindow, t, flags);
                 var privacyIcon = t.GetField("PrivacyTabIcon", flags)?.GetValue(settingsWindow) as FrameworkElement;
                 var upgradeTabButton = t.GetField("UpgradeTabButton", flags)?.GetValue(settingsWindow) as Button;
-                var showTabMethod = t.GetMethod("ShowTab", flags);
+                var applyCurrentTabButtonStateMethod = t.GetMethod("ApplyCurrentTabButtonState", flags);
                 var selectedTabBgField = t.GetField("_selectedTabBackgroundBrush", flags);
                 var currentTabField = t.GetField("_currentTab", flags);
+                Brush? selectedTabBg = selectedTabBgField?.GetValue(settingsWindow) as Brush;
 
                 var (tabButton, tabText) = CreateSidebarTabButton(anchorTabButton, privacyIcon, isChinese);
                 if (!InsertSidebarButton(anchorTabButton, upgradeTabButton, tabButton))
@@ -157,8 +166,9 @@ namespace TopBarAdaptiveColor
                     return null;
                 }
 
-                var (toolboxPanel, masterToggle, masterStateLabel, masterContainers, toggleControls, dependentRows) =
-                    BuildToolboxScrollPanel(settingsWindow, anchorPanel, notificationCanvas, acrylicCheckBox, isChinese);
+                var localizers = new List<Action<bool>>();
+                var (toolboxPanel, masterToggle, masterStateLabel, masterContainers, toggleControls, dependentRows, updateLanguageVisuals) =
+                    BuildToolboxScrollPanel(settingsWindow, anchorPanel, notificationCanvas, acrylicCheckBox, isChinese, selectedTabBg, localizers);
                 if (!InsertContentPanel(anchorPanel, toolboxPanel))
                 {
                     DiagnosticLog.Warn("TopBarSettingsInjector: Unable to attach MagicToolbox content panel.");
@@ -173,7 +183,8 @@ namespace TopBarAdaptiveColor
                     masterToggle,
                     masterStateLabel,
                     isChinese,
-                    showTabMethod,
+                    updateLanguageVisuals,
+                    applyCurrentTabButtonStateMethod,
                     selectedTabBgField,
                     currentTabField);
 
@@ -183,8 +194,10 @@ namespace TopBarAdaptiveColor
                     host._toggleControls[kv.Key] = kv.Value;
                 }
                 host._dependentRows.AddRange(dependentRows);
+                host._localizers.AddRange(localizers);
                 host.SyncMasterVisualState();
                 host.SyncDependentRowStates();
+                host.UpdateLanguageVisualsOnly();
 
                 host.HookNavigationAndLifecycle(settingsWindow, t, flags);
                 DiagnosticLog.Info($"Injected modular MagicToolbox tab & page {ToolboxModuleRegistry.ToolboxVersion} ({host._toggleControls.Count} toggles).");
@@ -221,12 +234,39 @@ namespace TopBarAdaptiveColor
                 SyncDependentRowStates();
             }
 
+            private void UpdateLanguageVisualsOnly()
+            {
+                _updateLanguageVisuals(_isChinese);
+            }
+
+            private void ApplyLanguage(bool chinese)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (_isChinese != chinese)
+                {
+                    _isChinese = chinese;
+                    _toolboxButtonText.Text = chinese ? "Magic 视界工具箱" : "Magic Toolbox";
+                    AutomationProperties.SetName(_toolboxButton, _toolboxButtonText.Text);
+                    for (int i = 0; i < _localizers.Count; i++)
+                    {
+                        _localizers[i](chinese);
+                    }
+                    SyncMasterVisualState();
+                }
+
+                UpdateLanguageVisualsOnly();
+            }
+
             private void SyncMasterVisualState()
             {
                 bool masterEnabled = AdaptiveSettingsStore.IsMasterEnabled;
                 _masterStateLabel.Text = _isChinese
-                    ? (masterEnabled ? "总开关 · 已开启" : "总开关 · 已关闭")
-                    : (masterEnabled ? "Master · On" : "Master · Off");
+                        ? (masterEnabled ? "总开关：开" : "总开关：关")
+                    : (masterEnabled ? "Master: On" : "Master: Off");
 
                 foreach (var container in _masterControlledContainers)
                 {
@@ -331,6 +371,7 @@ namespace TopBarAdaptiveColor
 
                 AdaptiveSettingsStore.MasterEnabledChanged += OnStoreMasterEnabledChanged;
                 AdaptiveSettingsStore.ModuleChanged += OnStoreModuleChanged;
+                AdaptiveSettingsStore.UiLanguageChanged += OnStoreUiLanguageChanged;
                 SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
                 settingsWindow.IsVisibleChanged += OnWindowIsVisibleChanged;
                 settingsWindow.Closed += OnWindowClosed;
@@ -407,6 +448,19 @@ namespace TopBarAdaptiveColor
                 }));
             }
 
+            private void OnStoreUiLanguageChanged(bool chinese)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _window.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    ApplyLanguage(chinese);
+                }));
+            }
+
             private void OnStoreModuleChanged(string moduleId, bool enabled)
             {
                 if (_disposed)
@@ -440,6 +494,7 @@ namespace TopBarAdaptiveColor
                 _disposed = true;
                 AdaptiveSettingsStore.MasterEnabledChanged -= OnStoreMasterEnabledChanged;
                 AdaptiveSettingsStore.ModuleChanged -= OnStoreModuleChanged;
+                AdaptiveSettingsStore.UiLanguageChanged -= OnStoreUiLanguageChanged;
                 SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
                 _window.IsVisibleChanged -= OnWindowIsVisibleChanged;
                 _window.Closed -= OnWindowClosed;
@@ -464,25 +519,25 @@ namespace TopBarAdaptiveColor
 
                 try
                 {
-                    if (_showTabMethod != null)
+                    // v63 ShowTab(TopBarSettingsTab) only accepts the five native tabs (0..4) and has no
+                    // toolbox page. Mark the current tab as out-of-range so the official code treats no
+                    // native tab as selected, collapse native panels, then let the official routine
+                    // re-apply native tab button visuals (all unselected) before showing our panel.
+                    if (_currentTabField != null)
                     {
-                        _showTabMethod.Invoke(_window, new object[] { ToolboxTabIndex });
+                        _currentTabField.SetValue(_window, Enum.ToObject(_currentTabField.FieldType, ToolboxTabIndex));
                     }
-                    else
-                    {
-                        foreach (var p in _nativePanels)
-                        {
-                            p.Visibility = Visibility.Collapsed;
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    DiagnosticLog.Warn($"ShowTab({ToolboxTabIndex}) failed: {ex.Message}");
+
                     foreach (var p in _nativePanels)
                     {
                         p.Visibility = Visibility.Collapsed;
                     }
+
+                    _applyCurrentTabButtonStateMethod?.Invoke(_window, null);
+                }
+                catch (Exception ex)
+                {
+                    DiagnosticLog.Warn($"Toolbox tab visual sync failed: {ex.Message}");
                 }
 
                 _toolboxPanel.Visibility = Visibility.Visible;
@@ -870,12 +925,15 @@ namespace TopBarAdaptiveColor
                 TextBlock MasterStateLabel,
                 List<FrameworkElement> MasterControlledContainers,
                 Dictionary<string, CheckBox> Toggles,
-                List<(IReadOnlyList<string>? Parents, IReadOnlyList<string>? DisabledWhen, FrameworkElement Row, CheckBox? Toggle)> DependentRows) BuildToolboxScrollPanel(
+                List<(IReadOnlyList<string>? Parents, IReadOnlyList<string>? DisabledWhen, FrameworkElement Row, CheckBox? Toggle)> DependentRows,
+                Action<bool> UpdateLanguageVisuals) BuildToolboxScrollPanel(
                 Window settingsWindow,
                 FrameworkElement anchorPanel,
                 Canvas? notificationCanvas,
                 CheckBox? templateCheckBox,
-                bool isChinese)
+                bool isChinese,
+                Brush? selectedTabBg,
+                List<Action<bool>> localizers)
             {
                 var toggles = new Dictionary<string, CheckBox>(StringComparer.Ordinal);
                 var dependentRows = new List<(IReadOnlyList<string>? Parents, IReadOnlyList<string>? DisabledWhen, FrameworkElement Row, CheckBox? Toggle)>();
@@ -891,7 +949,7 @@ namespace TopBarAdaptiveColor
                     PanningMode = PanningMode.VerticalOnly,
                     Focusable = false,
                     Margin = anchorPanel.Margin,
-                    HorizontalAlignment = anchorPanel.HorizontalAlignment,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
                     VerticalAlignment = anchorPanel.VerticalAlignment
                 };
 
@@ -942,6 +1000,10 @@ namespace TopBarAdaptiveColor
                     VerticalAlignment = VerticalAlignment.Center
                 };
                 pageTitle.SetResourceReference(TextBlock.ForegroundProperty, "SettingsPrimaryTextBrush");
+                localizers.Add(delegate(bool zh)
+                {
+                    pageTitle.Text = zh ? "Magic 视界工具箱" : "Magic Toolbox";
+                });
                 titleRow.Children.Add(pageTitle);
 
                 var versionBadgeText = new TextBlock
@@ -981,8 +1043,8 @@ namespace TopBarAdaptiveColor
                 var masterStateLabel = new TextBlock
                 {
                     Text = isChinese
-                        ? (masterEnabled ? "总开关 · 已开启" : "总开关 · 已关闭")
-                        : (masterEnabled ? "Master · On" : "Master · Off"),
+                    ? (masterEnabled ? "总开关：开" : "总开关：关")
+                        : (masterEnabled ? "Master: On" : "Master: Off"),
                     FontFamily = baseFont,
                     FontSize = 12.0,
                     VerticalAlignment = VerticalAlignment.Center,
@@ -1000,11 +1062,14 @@ namespace TopBarAdaptiveColor
                     Cursor = templateCheckBox?.Cursor ?? Cursors.Hand,
                     VerticalAlignment = VerticalAlignment.Center,
                     IsChecked = masterEnabled,
-                    ToolTip = isChinese
-                        ? "一键启用或暂时停用工具箱全部增强与修复功能（保留各项已选配置）"
-                        : "Enable or pause all toolbox enhancements and fixes at once (preserves per-module choices)"
+                    ToolTip = isChinese ? "启用或暂停全部功能" : "Enable or pause all features"
                 };
                 AutomationProperties.SetName(masterToggle, isChinese ? "Magic 视界工具箱总开关" : "Magic Toolbox Master Switch");
+                localizers.Add(delegate(bool zh)
+                {
+                    masterToggle.ToolTip = zh ? "启用或暂停全部功能" : "Enable or pause all features";
+                    AutomationProperties.SetName(masterToggle, zh ? "Magic 视界工具箱总开关" : "Magic Toolbox Master Switch");
+                });
                 masterToggle.Click += (_, _) =>
                 {
                     AdaptiveSettingsStore.SetMasterEnabled(masterToggle.IsChecked == true);
@@ -1017,9 +1082,7 @@ namespace TopBarAdaptiveColor
 
                 var pageSubtitle = new TextBlock
                 {
-                    Text = isChinese
-                        ? $"功能配置与修复选项 · {ToolboxModuleRegistry.GitHubRepoUrl}"
-                        : $"Configuration & fixes · {ToolboxModuleRegistry.GitHubRepoUrl}",
+                    Text = ToolboxModuleRegistry.GitHubRepoUrl,
                     FontFamily = baseFont,
                     FontSize = 12.0,
                     TextWrapping = TextWrapping.Wrap,
@@ -1044,6 +1107,61 @@ namespace TopBarAdaptiveColor
                 };
                 rootStack.Children.Add(pageSubtitle);
 
+                Brush activeLangBg = selectedTabBg ?? new SolidColorBrush(Color.FromArgb(51, 37, 111, 255));
+                var languageCard = new Border
+                {
+                    CornerRadius = new CornerRadius(12),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(0.0, 0.0, 0.0, 12.0),
+                    SnapsToDevicePixels = true
+                };
+                languageCard.SetResourceReference(Border.BackgroundProperty, "SettingsCardBackgroundBrush");
+                languageCard.SetResourceReference(Border.BorderBrushProperty, "SettingsCardBorderBrush");
+
+                var languageGrid = new Grid
+                {
+                    Margin = new Thickness(16.0, 10.0, 16.0, 10.0),
+                    MinHeight = 36.0
+                };
+                languageGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+                languageGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var languageLabel = new TextBlock
+                {
+                    Text = "语言 / Language",
+                    FontFamily = baseFont,
+                    FontSize = 14.0,
+                    FontWeight = FontWeights.Normal,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0.0, 0.0, 16.0, 0.0)
+                };
+                languageLabel.SetResourceReference(TextBlock.ForegroundProperty, "SettingsPrimaryTextBrush");
+                Grid.SetColumn(languageLabel, 0);
+                languageGrid.Children.Add(languageLabel);
+
+                var languageButtons = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var zhLanguageButton = CreateLanguagePillButton("简体中文", baseFont, out TextBlock zhLanguageLabel);
+                var enLanguageButton = CreateLanguagePillButton("English", baseFont, out TextBlock enLanguageLabel);
+                zhLanguageButton.Click += (_, _) => AdaptiveSettingsStore.SetUiLanguage(true);
+                enLanguageButton.Click += (_, _) => AdaptiveSettingsStore.SetUiLanguage(false);
+                languageButtons.Children.Add(zhLanguageButton);
+                languageButtons.Children.Add(enLanguageButton);
+                Grid.SetColumn(languageButtons, 1);
+                languageGrid.Children.Add(languageButtons);
+
+                languageCard.Child = languageGrid;
+                rootStack.Children.Add(languageCard);
+
+                Action<bool> updateLanguageVisuals = delegate(bool zh)
+                {
+                    ApplyLanguagePillVisual(zhLanguageButton, zhLanguageLabel, zh, activeLangBg);
+                    ApplyLanguagePillVisual(enLanguageButton, enLanguageLabel, !zh, activeLangBg);
+                };
+
                 foreach (var cat in ToolboxModuleRegistry.Categories)
                 {
                     var items = ToolboxModuleRegistry.Modules.Where(m => m.Category == cat.Category).ToList();
@@ -1061,6 +1179,10 @@ namespace TopBarAdaptiveColor
                         Margin = new Thickness(16.0, 6.0, 0.0, 8.0)
                     };
                     sectionHeader.SetResourceReference(TextBlock.ForegroundProperty, "SettingsPrimaryTextBrush");
+                    localizers.Add(delegate(bool zh)
+                    {
+                        sectionHeader.Text = zh ? cat.TitleZh : cat.TitleEn;
+                    });
                     rootStack.Children.Add(sectionHeader);
 
                     var cardBorder = new Border
@@ -1092,7 +1214,7 @@ namespace TopBarAdaptiveColor
                             cardStack.Children.Add(divider);
                         }
 
-                        var row = BuildModuleRow(settingsWindow, items[i], templateCheckBox, baseFont, isChinese, toggles, dependentRows);
+                        var row = BuildModuleRow(settingsWindow, items[i], templateCheckBox, baseFont, isChinese, toggles, dependentRows, localizers);
                         cardStack.Children.Add(row);
                     }
 
@@ -1106,7 +1228,7 @@ namespace TopBarAdaptiveColor
                 }
 
                 scroll.Content = rootStack;
-                return (scroll, masterToggle, masterStateLabel, masterControlledContainers, toggles, dependentRows);
+                return (scroll, masterToggle, masterStateLabel, masterControlledContainers, toggles, dependentRows, updateLanguageVisuals);
             }
 
             private static FrameworkElement BuildModuleRow(
@@ -1116,7 +1238,8 @@ namespace TopBarAdaptiveColor
                 FontFamily baseFont,
                 bool isChinese,
                 Dictionary<string, CheckBox> toggles,
-                List<(IReadOnlyList<string>? Parents, IReadOnlyList<string>? DisabledWhen, FrameworkElement Row, CheckBox? Toggle)> dependentRows)
+                List<(IReadOnlyList<string>? Parents, IReadOnlyList<string>? DisabledWhen, FrameworkElement Row, CheckBox? Toggle)> dependentRows,
+                List<Action<bool>> localizers)
             {
                 bool isSubOption = module.ParentModuleIds is { Count: > 0 } ||
                                    module.DisabledWhenModuleIds is { Count: > 0 };
@@ -1151,9 +1274,10 @@ namespace TopBarAdaptiveColor
                 titleTb.SetResourceReference(TextBlock.ForegroundProperty, "SettingsPrimaryTextBrush");
                 textPanel.Children.Add(titleTb);
 
+                TextBlock? descTb = null;
                 if (!string.IsNullOrEmpty(descText))
                 {
-                    var descTb = new TextBlock
+                    descTb = new TextBlock
                     {
                         Text = descText,
                         FontFamily = baseFont,
@@ -1164,6 +1288,15 @@ namespace TopBarAdaptiveColor
                     descTb.SetResourceReference(TextBlock.ForegroundProperty, "SettingsSecondaryTextBrush");
                     textPanel.Children.Add(descTb);
                 }
+
+                localizers.Add(delegate(bool zh)
+                {
+                    titleTb.Text = zh ? module.TitleZh : module.TitleEn;
+                    if (descTb != null)
+                    {
+                        descTb.Text = zh ? module.DescriptionZh : module.DescriptionEn;
+                    }
+                });
 
                 if (isSubOption)
                 {
@@ -1215,13 +1348,27 @@ namespace TopBarAdaptiveColor
                     toggles[module.Id] = cb;
                     createdToggle = cb;
                     actionControl = cb;
+                    localizers.Add(delegate(bool zh)
+                    {
+                        cb.ToolTip = zh ? module.DescriptionZh : module.DescriptionEn;
+                        AutomationProperties.SetName(cb, zh ? module.TitleZh : module.TitleEn);
+                    });
                 }
                 else
                 {
                     string actionText = isChinese
                         ? (module.ActionTextZh ?? "执行")
                         : (module.ActionTextEn ?? "Run");
-                    actionControl = CreateActionButton(settingsWindow, actionText, baseFont, module.ActionHandler, module.IsDestructiveAction);
+                    var actionButton = CreateActionButton(settingsWindow, actionText, baseFont, module.ActionHandler, module.IsDestructiveAction);
+                    actionControl = actionButton;
+                    localizers.Add(delegate(bool zh)
+                    {
+                        string localizedActionText = zh
+                            ? (module.ActionTextZh ?? "执行")
+                            : (module.ActionTextEn ?? "Run");
+                        actionButton.Content = localizedActionText;
+                        AutomationProperties.SetName(actionButton, localizedActionText);
+                    });
                 }
 
                 Grid.SetColumn(actionControl, 1);
@@ -1233,6 +1380,61 @@ namespace TopBarAdaptiveColor
                 }
 
                 return grid;
+            }
+
+            private static Button CreateLanguagePillButton(string text, FontFamily baseFont, out TextBlock label)
+            {
+                var template = new ControlTemplate(typeof(Button));
+                var borderFactory = new FrameworkElementFactory(typeof(Border));
+                borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+                borderFactory.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+                borderFactory.SetValue(Border.PaddingProperty, new Thickness(12, 5, 12, 5));
+                borderFactory.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+                borderFactory.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+
+                var presenterFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+                presenterFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                presenterFactory.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+                borderFactory.AppendChild(presenterFactory);
+                template.VisualTree = borderFactory;
+
+                label = new TextBlock
+                {
+                    Text = text,
+                    FontFamily = baseFont,
+                    FontSize = 12.5
+                };
+                var btn = new Button
+                {
+                    Content = label,
+                    FontFamily = baseFont,
+                    FontSize = 12.5,
+                    MinWidth = 76.0,
+                    Height = 28.0,
+                    Cursor = Cursors.Hand,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Template = template,
+                    Focusable = false,
+                    Margin = new Thickness(8.0, 0.0, 0.0, 0.0)
+                };
+                AutomationProperties.SetName(btn, text);
+                return btn;
+            }
+
+            private static void ApplyLanguagePillVisual(Button btn, TextBlock label, bool active, Brush activeBg)
+            {
+                if (active)
+                {
+                    btn.Background = activeBg;
+                    btn.BorderBrush = Brushes.Transparent;
+                    label.Foreground = Brushes.White;
+                }
+                else
+                {
+                    btn.SetResourceReference(Control.BackgroundProperty, "SettingsSubCardBackgroundBrush");
+                    btn.SetResourceReference(Control.BorderBrushProperty, "SettingsCardBorderBrush");
+                    label.SetResourceReference(TextBlock.ForegroundProperty, "SettingsPrimaryTextBrush");
+                }
             }
 
             private static Button CreateActionButton(Window settingsWindow, string text, FontFamily baseFont, Action? handler, bool isDestructive = false)

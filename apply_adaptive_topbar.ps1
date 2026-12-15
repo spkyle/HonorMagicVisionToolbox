@@ -39,7 +39,7 @@ if (-not (Test-Path $appDir)) {
     throw "未找到荣耀 Magic 视界安装目录: $appDir"
 }
 
-$srcDll = Join-Path $PSScriptRoot "bin\Release\net6.0-windows\TopBarAdaptiveColor.dll"
+$srcDll = Join-Path $PSScriptRoot "bin\Release\net8.0-windows\TopBarAdaptiveColor.dll"
 $dstDll = Join-Path $appDir "TopBarAdaptiveColor.dll"
 $srcRestore = Join-Path $PSScriptRoot "restore_topbar.ps1"
 $dstRestore = Join-Path $appDir "restore_adaptive_topbar.ps1"
@@ -48,15 +48,15 @@ $bakPath = Join-Path $appDir "magictaskbar-ui.runtimeconfig.json.bak"
 
 $ccDir = "C:\Program Files\HONOR\NotifControlUI"
 $ccExe = Join-Path $ccDir "ControlCenterTrayUI.exe"
-$srcBoostDll = Join-Path $PSScriptRoot "bin\Release\net6.0-windows\ControlCenterSpeedBoost.dll"
-$srcBoostCfg = Join-Path $PSScriptRoot "bin\Release\net6.0-windows\ControlCenterTrayUI.exe.config"
+$srcBoostDll = Join-Path $PSScriptRoot "bin\Release\net8.0-windows\ControlCenterSpeedBoost.dll"
+$srcBoostCfg = Join-Path $PSScriptRoot "bin\Release\net8.0-windows\ControlCenterTrayUI.exe.config"
 $dstBoostDll = Join-Path $ccDir "ControlCenterSpeedBoost.dll"
 $dstBoostCfg = Join-Path $ccDir "ControlCenterTrayUI.exe.config"
 $bakBoostCfg = Join-Path $ccDir "ControlCenterTrayUI.exe.config.bak"
 
 $mcDir = "C:\Program Files\HONOR\PCManager"
 $mcExe = Join-Path $mcDir "MessageCenterUI.exe"
-$srcBridgeDll = Join-Path $PSScriptRoot "bin\Release\net6.0-windows\MessageCenterBridge.dll"
+$srcBridgeDll = Join-Path $PSScriptRoot "bin\Release\net8.0-windows\MessageCenterBridge.dll"
 $dstBridgeDll = Join-Path $mcDir "MessageCenterBridge.dll"
 $dstBridgeCfg = Join-Path $mcDir "MessageCenterUI.exe.config"
 $bakBridgeCfg = Join-Path $mcDir "MessageCenterUI.exe.config.bak"
@@ -72,21 +72,26 @@ if (-not $needsBuild -and (Test-Path (Join-Path $PSScriptRoot "TopBarAdaptiveCol
     }
 }
 if ($needsBuild) {
-    if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-        throw "未找到预编译的 bin\Release 产物且本机未安装 .NET SDK。请确认下载并完整解压 Release 页面中的 MagicVisionToolbox-v*.zip（不要只下载 Source code 源码包）。"
+    $dotnetExe = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe"
+    if (-not (Test-Path $dotnetExe)) {
+        $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+        if ($null -eq $dotnetCmd) {
+            throw "未找到预编译的 bin\Release 产物且本机未安装 .NET SDK。请确认下载并完整解压 Release 页面中的 MagicVisionToolbox-v*.zip（不要只下载 Source code 源码包）。"
+        }
+        $dotnetExe = $dotnetCmd.Source
     }
     $csprojPath = Join-Path $PSScriptRoot "TopBarAdaptiveColor.csproj"
     $assetsPath = Join-Path $PSScriptRoot "obj\project.assets.json"
     if (Test-Path $assetsPath) {
         Write-Host "正在离线快速编译最新补丁产物 (dotnet build -c Release --no-restore)..." -ForegroundColor Cyan
-        dotnet build $csprojPath -c Release --no-restore /nr:false
+        & $dotnetExe build $csprojPath -c Release --no-restore /nr:false
         if ($LASTEXITCODE -ne 0) {
             Write-Host "离线编译未通过，正在尝试完整还原并编译..." -ForegroundColor Yellow
-            dotnet build $csprojPath -c Release /nr:false
+            & $dotnetExe build $csprojPath -c Release /nr:false
         }
     } else {
         Write-Host "正在编译最新补丁产物 (dotnet build -c Release)..." -ForegroundColor Cyan
-        dotnet build $csprojPath -c Release /nr:false
+        & $dotnetExe build $csprojPath -c Release /nr:false
     }
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet build 失败 (ExitCode=$LASTEXITCODE)。"

@@ -16,15 +16,50 @@ namespace TopBarAdaptiveColor
 
         private static readonly Dictionary<string, bool> ModuleStates = new(StringComparer.Ordinal);
         private static bool _masterEnabled = true;
+        private static string _uiLanguage = UiLanguageAuto;
         private static bool _loaded;
 
+        public const string UiLanguageAuto = "auto";
+        public const string UiLanguageZh = "zh";
+        public const string UiLanguageEn = "en";
+
+        private static readonly string[] TopBarVisualLegacyKeys =
+        {
+            "adaptive_topbar_color",
+            "adaptive_topbar_gap_fix",
+            "topbar_popup_edge_clamp"
+        };
+
+        private static readonly string[] TopBarInteractionLegacyKeys =
+        {
+            "hidden_tray_icon_pinning",
+            "native_tray_right_click",
+            "topbar_maximized_window_drag"
+        };
+
+        private static readonly string[] DockInteractionLegacyKeys =
+        {
+            "dock_start_native_menu",
+            "dock_preview_keep_open_on_close",
+            "dock_preview_aero_peek",
+            "dock_preview_transfer_corridor"
+        };
+
+        private static readonly string[] ResponseSpeedLegacyKeys =
+        {
+            "fast_settings_response",
+            "fast_notification_response",
+            "fast_open_software_rendering",
+            "fast_open_idle_memory_trim"
+        };
+
         public static event Action<bool>? MasterEnabledChanged;
+        public static event Action<bool>? UiLanguageChanged;
         public static event Action<bool>? NativeWindowsDesktopChanged;
         public static event Action<bool>? DisableTopBarChanged;
         public static event Action<bool>? DisableDockChanged;
         public static event Action<bool>? EnabledChanged;
         public static event Action<bool>? GapFixChanged;
-        public static event Action<bool>? YoyoClawChanged;
         public static event Action<bool>? NotificationAlertAnimationChanged;
         public static event Action<bool>? FastSettingsChanged;
         public static event Action<bool>? FastNotificationChanged;
@@ -34,13 +69,15 @@ namespace TopBarAdaptiveColor
         public static event Action<bool>? HiddenTrayIconPinningChanged;
         public static event Action<bool>? TopBarMaximizedWindowDragChanged;
         public static event Action<bool>? DockStartNativeMenuChanged;
-        public static event Action<bool>? DockHighRefreshRateChanged;
+        public static event Action<bool>? DockMotionBoostChanged;
         public static event Action<bool>? DockPreviewKeepOpenChanged;
         public static event Action<bool>? DockPreviewAeroPeekChanged;
         public static event Action<bool>? DockPreviewTransferCorridorChanged;
         public static event Action<bool>? TopBarPopupEdgeClampChanged;
         public static event Action<bool>? FastDesktopRightClickChanged;
         public static event Action<bool>? TouchpadThreeFingerSearchChanged;
+        public static event Action<bool>? HideYoyoClawBannerChanged;
+        public static event Action<bool>? HideRecentClipboardChanged;
         public static event Action<string, bool>? ModuleChanged;
 
         public static bool IsMasterEnabled
@@ -55,49 +92,105 @@ namespace TopBarAdaptiveColor
             }
         }
 
+        public static bool? UiLanguageIsChinese
+        {
+            get
+            {
+                lock (Sync)
+                {
+                    EnsureLoadedLocked();
+                    if (string.Equals(_uiLanguage, UiLanguageZh, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    if (string.Equals(_uiLanguage, UiLanguageEn, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    return null;
+                }
+            }
+        }
+
+        public static string UiLanguageValue
+        {
+            get
+            {
+                lock (Sync)
+                {
+                    EnsureLoadedLocked();
+                    return _uiLanguage;
+                }
+            }
+        }
+
+        public static void SetUiLanguage(bool chinese)
+        {
+            string target = chinese ? UiLanguageZh : UiLanguageEn;
+            bool changed;
+            lock (Sync)
+            {
+                EnsureLoadedLocked();
+                changed = !string.Equals(_uiLanguage, target, StringComparison.OrdinalIgnoreCase);
+                if (changed)
+                {
+                    _uiLanguage = target;
+                    SaveLocked();
+                }
+            }
+
+            if (changed)
+            {
+                DiagnosticLog.Info($"Toolbox UI language updated: {target}");
+                UiLanguageChanged?.Invoke(chinese);
+            }
+        }
+
         public static bool IsNativeWindowsDesktopEnabled => IsModuleEnabled(ToolboxModuleIds.NativeWindowsDesktop, false);
 
         public static bool IsTopBarDisabled => IsModuleEnabled(ToolboxModuleIds.DisableTopBar, false);
 
         public static bool IsDockDisabled => IsModuleEnabled(ToolboxModuleIds.DisableDock, false);
 
-        public static bool IsEnabled => IsModuleEnabled(ToolboxModuleIds.AdaptiveTopBarColor, true);
+        public static bool IsEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarVisualFix, true);
 
-        public static bool IsGapFixEnabled => IsModuleEnabled(ToolboxModuleIds.AdaptiveTopBarGapFix, true);
-
-        public static bool IsYoyoClawVisible => IsModuleEnabled(ToolboxModuleIds.ShowYoyoClawButton, true);
+        public static bool IsGapFixEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarVisualFix, true);
 
         public static bool IsNotificationAlertAnimationEnabled => IsModuleEnabled(ToolboxModuleIds.NotificationAlertAnimation, true);
 
-        public static bool IsFastSettingsResponseEnabled => IsModuleEnabled(ToolboxModuleIds.FastSettingsResponse, true);
+        public static bool IsFastSettingsResponseEnabled => IsModuleEnabled(ToolboxModuleIds.ResponseSpeedOptimization, true);
 
-        public static bool IsFastNotificationResponseEnabled => IsModuleEnabled(ToolboxModuleIds.FastNotificationResponse, true);
+        public static bool IsFastNotificationResponseEnabled => IsModuleEnabled(ToolboxModuleIds.ResponseSpeedOptimization, true);
 
-        public static bool IsFastOpenSoftwareRenderingEnabled => IsModuleEnabled(ToolboxModuleIds.FastOpenSoftwareRendering, true);
+        public static bool IsFastOpenSoftwareRenderingEnabled => IsModuleEnabled(ToolboxModuleIds.ResponseSpeedOptimization, true);
 
-        public static bool IsFastOpenIdleMemoryTrimEnabled => IsModuleEnabled(ToolboxModuleIds.FastOpenIdleMemoryTrim, true);
+        public static bool IsFastOpenIdleMemoryTrimEnabled => IsModuleEnabled(ToolboxModuleIds.ResponseSpeedOptimization, true);
 
-        public static bool IsNativeTrayRightClickEnabled => IsModuleEnabled(ToolboxModuleIds.NativeTrayRightClick, true);
+        public static bool IsNativeTrayRightClickEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarInteractionEnhance, true);
 
-        public static bool IsHiddenTrayIconPinningEnabled => IsModuleEnabled(ToolboxModuleIds.HiddenTrayIconPinning, true);
+        public static bool IsHiddenTrayIconPinningEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarInteractionEnhance, true);
 
-        public static bool IsTopBarMaximizedWindowDragEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarMaximizedWindowDrag, true);
+        public static bool IsTopBarMaximizedWindowDragEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarInteractionEnhance, true);
 
-        public static bool IsDockStartNativeMenuEnabled => IsModuleEnabled(ToolboxModuleIds.DockStartNativeMenu, true);
+        public static bool IsDockStartNativeMenuEnabled => IsModuleEnabled(ToolboxModuleIds.DockInteractionPreviewEnhance, true);
 
-        public static bool IsDockHighRefreshRateEnabled => IsModuleEnabled(ToolboxModuleIds.DockHighRefreshRate, true);
+        public static bool IsDockMotionBoostEnabled => IsModuleEnabled(ToolboxModuleIds.DockMotionBoost, true);
 
-        public static bool IsDockPreviewKeepOpenOnCloseEnabled => IsModuleEnabled(ToolboxModuleIds.DockPreviewKeepOpenOnClose, true);
+        public static bool IsDockPreviewKeepOpenOnCloseEnabled => IsModuleEnabled(ToolboxModuleIds.DockInteractionPreviewEnhance, true);
 
-        public static bool IsDockPreviewAeroPeekEnabled => IsModuleEnabled(ToolboxModuleIds.DockPreviewAeroPeek, true);
+        public static bool IsDockPreviewAeroPeekEnabled => IsModuleEnabled(ToolboxModuleIds.DockInteractionPreviewEnhance, true);
 
-        public static bool IsDockPreviewTransferCorridorEnabled => IsModuleEnabled(ToolboxModuleIds.DockPreviewTransferCorridor, true);
+        public static bool IsDockPreviewTransferCorridorEnabled => IsModuleEnabled(ToolboxModuleIds.DockInteractionPreviewEnhance, true);
 
-        public static bool IsTopBarPopupEdgeClampEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarPopupEdgeClamp, true);
+        public static bool IsTopBarPopupEdgeClampEnabled => IsModuleEnabled(ToolboxModuleIds.TopBarVisualFix, true);
 
         public static bool IsFastDesktopRightClickEnabled => IsModuleEnabled(ToolboxModuleIds.FastDesktopRightClick, true);
 
         public static bool IsTouchpadThreeFingerSearchEnabled => IsModuleEnabled(ToolboxModuleIds.TouchpadThreeFingerSearch, true);
+
+        public static bool IsHideYoyoClawBannerEnabled => IsModuleEnabled(ToolboxModuleIds.HideYoyoClawBanner, true);
+
+        public static bool IsHideRecentClipboardEnabled => IsModuleEnabled(ToolboxModuleIds.HideRecentClipboard, true);
 
         public static bool IsModuleEnabled(string moduleId, bool defaultValue = true)
         {
@@ -184,7 +277,7 @@ namespace TopBarAdaptiveColor
 
         public static void SetEnabled(bool enabled)
         {
-            SetModuleEnabled(ToolboxModuleIds.AdaptiveTopBarColor, enabled);
+            SetModuleEnabled(ToolboxModuleIds.TopBarVisualFix, enabled);
         }
 
         public static void SetModuleEnabled(string moduleId, bool enabled)
@@ -276,8 +369,7 @@ namespace TopBarAdaptiveColor
             }
 
             // Modules where true represents Honor's unmodified official behavior revert to true when toolbox is paused.
-            if (string.Equals(moduleId, ToolboxModuleIds.ShowYoyoClawButton, StringComparison.Ordinal) ||
-                string.Equals(moduleId, ToolboxModuleIds.TouchpadThreeFingerSearch, StringComparison.Ordinal))
+            if (string.Equals(moduleId, ToolboxModuleIds.TouchpadThreeFingerSearch, StringComparison.Ordinal))
             {
                 return true;
             }
@@ -313,73 +405,39 @@ namespace TopBarAdaptiveColor
             {
                 DisableDockChanged?.Invoke(enabled);
             }
-            else if (string.Equals(moduleId, ToolboxModuleIds.AdaptiveTopBarColor, StringComparison.Ordinal))
+            else if (string.Equals(moduleId, ToolboxModuleIds.TopBarVisualFix, StringComparison.Ordinal))
             {
                 EnabledChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.AdaptiveTopBarGapFix, StringComparison.Ordinal))
-            {
                 GapFixChanged?.Invoke(enabled);
+                TopBarPopupEdgeClampChanged?.Invoke(enabled);
             }
-            else if (string.Equals(moduleId, ToolboxModuleIds.ShowYoyoClawButton, StringComparison.Ordinal))
+            else if (string.Equals(moduleId, ToolboxModuleIds.TopBarInteractionEnhance, StringComparison.Ordinal))
             {
-                YoyoClawChanged?.Invoke(enabled);
+                HiddenTrayIconPinningChanged?.Invoke(enabled);
+                NativeTrayRightClickChanged?.Invoke(enabled);
+                TopBarMaximizedWindowDragChanged?.Invoke(enabled);
             }
             else if (string.Equals(moduleId, ToolboxModuleIds.NotificationAlertAnimation, StringComparison.Ordinal))
             {
                 NotificationAlertAnimationChanged?.Invoke(enabled);
             }
-            else if (string.Equals(moduleId, ToolboxModuleIds.FastSettingsResponse, StringComparison.Ordinal))
+            else if (string.Equals(moduleId, ToolboxModuleIds.DockMotionBoost, StringComparison.Ordinal))
             {
-                FastSettingsChanged?.Invoke(enabled);
+                DockMotionBoostChanged?.Invoke(enabled);
             }
-            else if (string.Equals(moduleId, ToolboxModuleIds.FastNotificationResponse, StringComparison.Ordinal))
-            {
-                FastNotificationChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.FastOpenSoftwareRendering, StringComparison.Ordinal))
-            {
-                FastOpenSoftwareRenderingChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.FastOpenIdleMemoryTrim, StringComparison.Ordinal))
-            {
-                FastOpenIdleMemoryTrimChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.NativeTrayRightClick, StringComparison.Ordinal))
-            {
-                NativeTrayRightClickChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.HiddenTrayIconPinning, StringComparison.Ordinal))
-            {
-                HiddenTrayIconPinningChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.TopBarMaximizedWindowDrag, StringComparison.Ordinal))
-            {
-                TopBarMaximizedWindowDragChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.DockStartNativeMenu, StringComparison.Ordinal))
+            else if (string.Equals(moduleId, ToolboxModuleIds.DockInteractionPreviewEnhance, StringComparison.Ordinal))
             {
                 DockStartNativeMenuChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.DockHighRefreshRate, StringComparison.Ordinal))
-            {
-                DockHighRefreshRateChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.DockPreviewKeepOpenOnClose, StringComparison.Ordinal))
-            {
                 DockPreviewKeepOpenChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.DockPreviewAeroPeek, StringComparison.Ordinal))
-            {
                 DockPreviewAeroPeekChanged?.Invoke(enabled);
-            }
-            else if (string.Equals(moduleId, ToolboxModuleIds.DockPreviewTransferCorridor, StringComparison.Ordinal))
-            {
                 DockPreviewTransferCorridorChanged?.Invoke(enabled);
             }
-            else if (string.Equals(moduleId, ToolboxModuleIds.TopBarPopupEdgeClamp, StringComparison.Ordinal))
+            else if (string.Equals(moduleId, ToolboxModuleIds.ResponseSpeedOptimization, StringComparison.Ordinal))
             {
-                TopBarPopupEdgeClampChanged?.Invoke(enabled);
+                FastSettingsChanged?.Invoke(enabled);
+                FastNotificationChanged?.Invoke(enabled);
+                FastOpenSoftwareRenderingChanged?.Invoke(enabled);
+                FastOpenIdleMemoryTrimChanged?.Invoke(enabled);
             }
             else if (string.Equals(moduleId, ToolboxModuleIds.FastDesktopRightClick, StringComparison.Ordinal))
             {
@@ -388,6 +446,14 @@ namespace TopBarAdaptiveColor
             else if (string.Equals(moduleId, ToolboxModuleIds.TouchpadThreeFingerSearch, StringComparison.Ordinal))
             {
                 TouchpadThreeFingerSearchChanged?.Invoke(enabled);
+            }
+            else if (string.Equals(moduleId, ToolboxModuleIds.HideYoyoClawBanner, StringComparison.Ordinal))
+            {
+                HideYoyoClawBannerChanged?.Invoke(enabled);
+            }
+            else if (string.Equals(moduleId, ToolboxModuleIds.HideRecentClipboard, StringComparison.Ordinal))
+            {
+                HideRecentClipboardChanged?.Invoke(enabled);
             }
         }
 
@@ -399,6 +465,7 @@ namespace TopBarAdaptiveColor
             }
 
             _loaded = true;
+            var explicitModuleKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var mod in ToolboxModuleRegistry.Modules)
             {
                 if (mod.ControlKind == ToolboxControlKind.Toggle)
@@ -427,10 +494,23 @@ namespace TopBarAdaptiveColor
                     _masterEnabled = masterProp.GetBoolean();
                 }
 
+                if (doc.RootElement.TryGetProperty("uiLanguage", out var langProp) &&
+                    langProp.ValueKind == JsonValueKind.String)
+                {
+                    string? lang = langProp.GetString();
+                    if (!string.IsNullOrEmpty(lang) &&
+                        (string.Equals(lang, UiLanguageZh, StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(lang, UiLanguageEn, StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(lang, UiLanguageAuto, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _uiLanguage = lang.ToLowerInvariant();
+                    }
+                }
+
                 if (doc.RootElement.TryGetProperty("enabled", out var legacyProp) &&
                     (legacyProp.ValueKind == JsonValueKind.True || legacyProp.ValueKind == JsonValueKind.False))
                 {
-                    ModuleStates[ToolboxModuleIds.AdaptiveTopBarColor] = legacyProp.GetBoolean();
+                    ModuleStates["adaptive_topbar_color"] = legacyProp.GetBoolean();
                 }
 
                 if (doc.RootElement.TryGetProperty("modules", out var modulesProp) &&
@@ -441,6 +521,7 @@ namespace TopBarAdaptiveColor
                         if (entry.Value.ValueKind == JsonValueKind.True || entry.Value.ValueKind == JsonValueKind.False)
                         {
                             ModuleStates[entry.Name] = entry.Value.GetBoolean();
+                            explicitModuleKeys.Add(entry.Name);
                         }
                     }
                 }
@@ -454,7 +535,9 @@ namespace TopBarAdaptiveColor
                         if (entry.Name.StartsWith("saved:", StringComparison.Ordinal) &&
                             (entry.Value.ValueKind == JsonValueKind.True || entry.Value.ValueKind == JsonValueKind.False))
                         {
-                            ModuleStates[entry.Name.Substring("saved:".Length)] = entry.Value.GetBoolean();
+                            string key = entry.Name.Substring("saved:".Length);
+                            ModuleStates[key] = entry.Value.GetBoolean();
+                            explicitModuleKeys.Add(key);
                         }
                     }
                 }
@@ -463,6 +546,74 @@ namespace TopBarAdaptiveColor
             {
                 DiagnosticLog.Warn($"Failed to load {ConfigPath}: {ex.Message}");
             }
+
+            MigrateLegacyKeysLocked(explicitModuleKeys);
+        }
+
+        /// <summary>
+        /// Migration of the 23 legacy toggles into 13 merged module ids.
+        /// Grouped keys collapse via logical OR so the merged control stays on if any sub-feature was on.
+        /// dock_high_refresh_rate -> dock_motion_boost (value preserved), show_yoyo_claw_button dropped.
+        /// </summary>
+        private static void MigrateLegacyKeysLocked(HashSet<string> explicitModuleKeys)
+        {
+            bool migrated = false;
+
+            migrated |= MergeLegacyGroupLocked(ToolboxModuleIds.TopBarVisualFix, explicitModuleKeys, TopBarVisualLegacyKeys);
+            migrated |= MergeLegacyGroupLocked(ToolboxModuleIds.TopBarInteractionEnhance, explicitModuleKeys, TopBarInteractionLegacyKeys);
+            migrated |= MergeLegacyGroupLocked(ToolboxModuleIds.DockInteractionPreviewEnhance, explicitModuleKeys, DockInteractionLegacyKeys);
+            migrated |= MergeLegacyGroupLocked(ToolboxModuleIds.ResponseSpeedOptimization, explicitModuleKeys, ResponseSpeedLegacyKeys);
+
+            if (ModuleStates.TryGetValue("dock_high_refresh_rate", out bool legacyMotionBoost))
+            {
+                ModuleStates.Remove("dock_high_refresh_rate");
+                if (!explicitModuleKeys.Contains(ToolboxModuleIds.DockMotionBoost))
+                {
+                    ModuleStates[ToolboxModuleIds.DockMotionBoost] = legacyMotionBoost;
+                }
+                migrated = true;
+            }
+
+            if (ModuleStates.Remove("show_yoyo_claw_button"))
+            {
+                migrated = true;
+            }
+
+            if (migrated)
+            {
+                DiagnosticLog.Info("Migrated legacy toolbox module keys to the merged 13-toggle layout.");
+                SaveLocked();
+            }
+        }
+
+        private static bool MergeLegacyGroupLocked(string mergedId, HashSet<string> explicitModuleKeys, string[] legacyIds)
+        {
+            bool anyLegacy = false;
+            bool anyEnabled = false;
+            for (int i = 0; i < legacyIds.Length; i++)
+            {
+                if (ModuleStates.TryGetValue(legacyIds[i], out bool legacyValue))
+                {
+                    anyLegacy = true;
+                    if (legacyValue)
+                    {
+                        anyEnabled = true;
+                    }
+                    ModuleStates.Remove(legacyIds[i]);
+                }
+            }
+
+            if (!anyLegacy)
+            {
+                return false;
+            }
+
+            if (!explicitModuleKeys.Contains(mergedId))
+            {
+                ModuleStates[mergedId] = anyEnabled;
+            }
+
+            return true;
         }
 
         private static void SaveLocked()
@@ -481,7 +632,7 @@ namespace TopBarAdaptiveColor
                     effectiveModules[kv.Key] = GetEffectiveModuleValueLocked(kv.Key, kv.Value);
                 }
 
-                bool legacyEnabled = effectiveModules.TryGetValue(ToolboxModuleIds.AdaptiveTopBarColor, out bool en)
+                bool legacyEnabled = effectiveModules.TryGetValue(ToolboxModuleIds.TopBarVisualFix, out bool en)
                     ? en
                     : _masterEnabled;
 
@@ -489,6 +640,7 @@ namespace TopBarAdaptiveColor
                 {
                     ["masterEnabled"] = _masterEnabled,
                     ["enabled"] = legacyEnabled,
+                    ["uiLanguage"] = _uiLanguage,
                     ["modules"] = effectiveModules
                 };
 

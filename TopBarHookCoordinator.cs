@@ -19,7 +19,7 @@ namespace TopBarAdaptiveColor
         private static readonly ConditionalWeakTable<Window, HiddenTrayPinEnhancer> HiddenTrayPinEnhancers = new();
         private static readonly ConditionalWeakTable<Window, DockPreviewEnhancer> DockPreviewEnhancers = new();
         private static readonly ConditionalWeakTable<Window, DockStartRightClickEnhancer> DockStartEnhancers = new();
-        private static readonly ConditionalWeakTable<Window, DockHighRefreshRateEnhancer> DockHighRefreshEnhancers = new();
+        private static readonly ConditionalWeakTable<Window, DockMotionBoostEnhancer> DockMotionBoostEnhancers = new();
         private static Timer? _uiPollTimer;
         private static int _uiHooked;
 
@@ -122,11 +122,16 @@ namespace TopBarAdaptiveColor
                 {
                     HiddenTrayPinEnhancers.Add(w, new HiddenTrayPinEnhancer(w));
                 }
+                MagicComponentController.OnTopBarWindowAttached(w);
                 return;
             }
 
             if (string.Equals(fullName, TopBarSettingsWindowTypeName, StringComparison.Ordinal))
             {
+                if (MagicComponentController.IsPrewarmingSettingsWindow)
+                {
+                    MagicComponentController.OnPrewarmSettingsWindowLoaded(w);
+                }
                 TopBarSettingsInjector.Attach(w);
                 TopBarSettingsFastReuse.Attach(w);
                 return;
@@ -155,15 +160,44 @@ namespace TopBarAdaptiveColor
 
             if (string.Equals(fullName, DockMainWindowTypeName, StringComparison.Ordinal))
             {
-                if (!DockStartEnhancers.TryGetValue(w, out _))
-                {
-                    DockStartEnhancers.Add(w, new DockStartRightClickEnhancer(w));
-                }
-                if (!DockHighRefreshEnhancers.TryGetValue(w, out _))
-                {
-                    DockHighRefreshEnhancers.Add(w, new DockHighRefreshRateEnhancer(w));
-                }
+                ScheduleDockEnhancerAttach(w);
             }
+        }
+
+        private static void ScheduleDockEnhancerAttach(Window dockWindow)
+        {
+            Dispatcher? dispatcher = dockWindow.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted)
+            {
+                return;
+            }
+
+            // Keep the first moments after TopBar appears completely free of heavy Dock hooking work
+            // so the user's very first TopBar click is not queued behind reflection/composition setup.
+            bool closed = false;
+            dockWindow.Closed += (s, e) => closed = true;
+            var timer = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(600)
+            };
+            timer.Tick += (s, e) =>
+            {
+                timer.Stop();
+                if (closed || dispatcher.HasShutdownStarted)
+                {
+                    return;
+                }
+
+                if (!DockStartEnhancers.TryGetValue(dockWindow, out _))
+                {
+                    DockStartEnhancers.Add(dockWindow, new DockStartRightClickEnhancer(dockWindow));
+                }
+                if (!DockMotionBoostEnhancers.TryGetValue(dockWindow, out _))
+                {
+                    DockMotionBoostEnhancers.Add(dockWindow, new DockMotionBoostEnhancer(dockWindow));
+                }
+            };
+            timer.Start();
         }
     }
 }

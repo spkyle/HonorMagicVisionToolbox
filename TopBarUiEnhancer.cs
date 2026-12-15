@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
@@ -16,8 +17,7 @@ namespace TopBarAdaptiveColor
 {
     /// <summary>
     /// Handles modular TopBar UI enhancements outside adaptive color sampling:
-    /// YOYO Claw button visibility and click-mode / zero-spawn IPC responsiveness on
-    /// ControlCenterButton and NotificationButton.
+    /// click-mode / zero-spawn IPC responsiveness on ControlCenterButton and NotificationButton.
     /// </summary>
     internal sealed class TopBarUiEnhancer : IDisposable
     {
@@ -42,12 +42,14 @@ namespace TopBarAdaptiveColor
         private static int _messageCenterPrewarmScheduled;
 
         private readonly Window _window;
-        private readonly Button? _yoyoButton;
         private readonly Button? _controlCenterButton;
         private readonly Button? _notificationButton;
+        private readonly System.Windows.Controls.Primitives.ToggleButton? _honorButton;
+        private readonly System.Windows.Controls.Primitives.Popup? _honorPopup;
+        private readonly FrameworkElement? _honorPopupRoot;
+        private readonly ItemsControl? _honorMenuItemsControl;
         private readonly FrameworkElement? _notificationIcon;
         private readonly ItemsControl? _statusItemsControl;
-        private readonly DependencyPropertyDescriptor? _yoyoVisibilityDescriptor;
         private readonly DependencyPropertyDescriptor? _notifSourceDescriptor;
         private readonly DependencyPropertyDescriptor? _notifBgDescriptor;
         private readonly DispatcherTimer? _notifAlertTimer;
@@ -61,6 +63,18 @@ namespace TopBarAdaptiveColor
         private static readonly Color NotificationAlertPillColor = Color.FromArgb(0x45, 0xED, 0x3D, 0x37);
         private readonly ClickMode _origControlCenterClickMode = ClickMode.Release;
         private readonly ClickMode _origNotificationClickMode = ClickMode.Release;
+        private readonly ClickMode _origHonorClickMode = ClickMode.Release;
+        private readonly Dictionary<Button, ClickMode> _honorMenuItemOrigClickModes = new();
+        private readonly Dictionary<System.Windows.Controls.Primitives.ButtonBase, ClickMode> _topBarPopupButtonOrigClickModes = new();
+        private readonly RoutedEventHandler _honorCheckedHandler;
+        private readonly MouseEventHandler _preArmMouseEnterHandler;
+        private static readonly uint PreArmControlCenterMessage = RegisterWindowMessageW("MagicToolbox.ControlCenterPreArm");
+        private long _lastControlCenterPreArmTick;
+        private readonly DispatcherTimer? _perfModeDelayTimer;
+        private readonly TimeSpan _origPerfModeDelayInterval = TimeSpan.FromMilliseconds(300);
+        private readonly object? _honorMenuService;
+        private int _perfModeHostProbeState;
+        private bool _honorButtonHooked;
         private readonly RoutedEventHandler? _origControlCenterClickHandler;
         private readonly RoutedEventHandler _fastControlCenterClickHandler;
         private readonly RoutedEventHandler? _origNotificationClickHandler;
@@ -78,8 +92,6 @@ namespace TopBarAdaptiveColor
         private readonly StatusNotificationTrayRelay _trayRelay;
         private readonly StatusNotificationBridgeCoordinator _bridgeCoordinator;
 
-        private Visibility _lastHonorYoyoVisibility = Visibility.Visible;
-        private bool _isSettingYoyoVisibility;
         private bool _controlCenterClickHooked;
         private bool _notificationClickHooked;
         private long _lastControlCenterFastOpenTick;
@@ -88,6 +100,9 @@ namespace TopBarAdaptiveColor
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr FindWindowExW(IntPtr hWndParent, IntPtr hWndChildAfter, string? lpszClass, string? lpszWindow);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint RegisterWindowMessageW(string lpString);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -132,6 +147,8 @@ namespace TopBarAdaptiveColor
             _window = topBarWindow ?? throw new ArgumentNullException(nameof(topBarWindow));
             _fastControlCenterClickHandler = OnControlCenterButtonClick;
             _fastNotificationClickHandler = OnNotificationButtonClick;
+            _honorCheckedHandler = OnHonorButtonChecked;
+            _preArmMouseEnterHandler = OnControlCenterPreArmMouseEnter;
 
             const BindingFlags flags =
                 BindingFlags.Instance |
@@ -139,10 +156,36 @@ namespace TopBarAdaptiveColor
                 BindingFlags.Public;
 
             Type t = topBarWindow.GetType();
-            _yoyoButton = t.GetField("YoyoClawButton", flags)?.GetValue(topBarWindow) as Button;
             _controlCenterButton = t.GetField("ControlCenterButton", flags)?.GetValue(topBarWindow) as Button;
             _notificationButton = t.GetField("NotificationButton", flags)?.GetValue(topBarWindow) as Button;
+            _honorButton = t.GetField("HonorButton", flags)?.GetValue(topBarWindow) as System.Windows.Controls.Primitives.ToggleButton;
+            _honorPopup = t.GetField("HonorPopup", flags)?.GetValue(topBarWindow) as System.Windows.Controls.Primitives.Popup;
+            _honorPopupRoot = t.GetField("HonorPopupRoot", flags)?.GetValue(topBarWindow) as FrameworkElement;
+            _honorMenuItemsControl = t.GetField("HonorMenuItemsControl", flags)?.GetValue(topBarWindow) as ItemsControl;
             _notificationIcon = t.GetField("NotificationIcon", flags)?.GetValue(topBarWindow) as FrameworkElement;
+            _perfModeDelayTimer = t.GetField("_perfModeOpenDelayTimer", flags)?.GetValue(topBarWindow) as DispatcherTimer;
+            if (_perfModeDelayTimer != null)
+            {
+                _origPerfModeDelayInterval = _perfModeDelayTimer.Interval;
+            }
+            _honorMenuService = t.GetField("_honorMenuService", flags)?.GetValue(topBarWindow);
+
+            string[] quickPopupFields =
+            {
+                "BatteryButton",
+                "NetworkButton",
+                "VolumeButton",
+                "BluetoothButton",
+                "InputMethodButton",
+                "DateButton"
+            };
+            foreach (string fieldName in quickPopupFields)
+            {
+                if (t.GetField(fieldName, flags)?.GetValue(topBarWindow) is System.Windows.Controls.Primitives.ButtonBase quickButton)
+                {
+                    _topBarPopupButtonOrigClickModes[quickButton] = quickButton.ClickMode;
+                }
+            }
             _statusItemsControl = t.GetField("StatusNotificationItemsControl", flags)?.GetValue(topBarWindow) as ItemsControl;
 
             _hasNotificationField = t.GetField("_hasNotification", flags);
@@ -167,14 +210,6 @@ namespace TopBarAdaptiveColor
                 _trackerStartMethod = notifTracker.GetType().GetMethod("Start", flags, null, Type.EmptyTypes, null);
             }
 
-            if (_yoyoButton != null)
-            {
-                _lastHonorYoyoVisibility = _yoyoButton.Visibility;
-                _yoyoVisibilityDescriptor = DependencyPropertyDescriptor.FromProperty(
-                    UIElement.VisibilityProperty, typeof(UIElement));
-                _yoyoVisibilityDescriptor?.AddValueChanged(_yoyoButton, OnYoyoButtonVisibilityChanged);
-            }
-
             if (_controlCenterButton != null)
             {
                 _origControlCenterClickMode = _controlCenterButton.ClickMode;
@@ -187,13 +222,25 @@ namespace TopBarAdaptiveColor
                 _origNotificationClickHandler = CreateClickHandlerDelegate(t, topBarWindow, "NotificationButton_Click", flags);
             }
 
+            if (_controlCenterButton != null)
+            {
+                _controlCenterButton.MouseEnter += _preArmMouseEnterHandler;
+            }
+            _window.PreviewMouseMove += OnTopBarPreviewMouseMove;
+
+            if (_honorButton != null)
+            {
+                _origHonorClickMode = _honorButton.ClickMode;
+                _honorButton.Checked += _honorCheckedHandler;
+                _honorButtonHooked = true;
+            }
+
             lock (LifecycleSync)
             {
                 ActiveInstances.Add(this);
                 _everAttachedToTopBar = true;
             }
 
-            AdaptiveSettingsStore.YoyoClawChanged += OnYoyoClawSettingChanged;
             AdaptiveSettingsStore.NotificationAlertAnimationChanged += OnNotificationAlertSettingChanged;
             AdaptiveSettingsStore.FastSettingsChanged += OnFastSettingsChanged;
             AdaptiveSettingsStore.FastNotificationChanged += OnFastSettingsChanged;
@@ -223,8 +270,8 @@ namespace TopBarAdaptiveColor
                 _notifAlertTimer.Start();
             }
 
-            ApplyYoyoVisibility();
             ApplyControlCenterClickMode();
+            ProbePerfModeHost();
             _trayRelay = new StatusNotificationTrayRelay(topBarWindow);
             _bridgeCoordinator = new StatusNotificationBridgeCoordinator(
                 topBarWindow,
@@ -234,8 +281,9 @@ namespace TopBarAdaptiveColor
             RefreshNotificationAlertVisual(allowImmediateShake: false);
 
             DiagnosticLog.Info(
-                $"TopBarUiEnhancer attached (yoyoFound={_yoyoButton != null}, controlCenterFound={_controlCenterButton != null}, " +
-                $"notificationFound={_notificationButton != null}, showYoyo={AdaptiveSettingsStore.IsYoyoClawVisible}, " +
+                $"TopBarUiEnhancer attached (controlCenterFound={_controlCenterButton != null}, " +
+                $"notificationFound={_notificationButton != null}, " +
+                $"honorButtonFound={_honorButton != null}, " +
                 $"fastSettings={AdaptiveSettingsStore.IsFastSettingsResponseEnabled}, " +
                 $"fastNotification={AdaptiveSettingsStore.IsFastNotificationResponseEnabled}).");
         }
@@ -254,22 +302,6 @@ namespace TopBarAdaptiveColor
             _ = HiddenTrayPinEnhancer.ActivateAppViaTrayOrLaunchAsync(record.LaunchPath, record.ProcessName, record.DisplayName);
         }
 
-        private void OnYoyoClawSettingChanged(bool _)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _window.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() =>
-            {
-                if (!_disposed)
-                {
-                    ApplyYoyoVisibility();
-                }
-            }));
-        }
-
         private void OnFastSettingsChanged(bool _)
         {
             if (_disposed)
@@ -284,47 +316,6 @@ namespace TopBarAdaptiveColor
                     ApplyControlCenterClickMode();
                 }
             }));
-        }
-
-        private void OnYoyoButtonVisibilityChanged(object? sender, EventArgs e)
-        {
-            if (_disposed || _isSettingYoyoVisibility || _yoyoButton == null)
-            {
-                return;
-            }
-
-            _lastHonorYoyoVisibility = _yoyoButton.Visibility;
-            if (!AdaptiveSettingsStore.IsYoyoClawVisible && _yoyoButton.Visibility != Visibility.Collapsed)
-            {
-                ApplyYoyoVisibility();
-            }
-        }
-
-        private void ApplyYoyoVisibility()
-        {
-            if (_yoyoButton == null)
-            {
-                return;
-            }
-
-            Visibility target = AdaptiveSettingsStore.IsYoyoClawVisible
-                ? _lastHonorYoyoVisibility
-                : Visibility.Collapsed;
-
-            if (_yoyoButton.Visibility == target)
-            {
-                return;
-            }
-
-            _isSettingYoyoVisibility = true;
-            try
-            {
-                _yoyoButton.Visibility = target;
-            }
-            finally
-            {
-                _isSettingYoyoVisibility = false;
-            }
         }
 
         private static RoutedEventHandler? CreateClickHandlerDelegate(
@@ -409,12 +400,221 @@ namespace TopBarAdaptiveColor
                 _fastNotificationClickHandler,
                 ref _notificationClickHooked);
 
+            ApplyHonorClickMode(fastSettingsEnabled);
+            ApplyTopBarPopupButtonClickModes(fastSettingsEnabled);
+            ApplyPerfModeDelayFastPath(fastSettingsEnabled);
+
             if (fastNotifEnabled)
             {
                 ScheduleMessageCenterPrewarmIfNeeded();
             }
 
             SyncHostWorkingSetTrimGuard(ShouldKeepHostWorkingSetWarm());
+        }
+
+        private void SchedulePerfModeHostProbe()
+        {
+            if (_perfModeDelayTimer == null || _honorMenuService == null)
+            {
+                return;
+            }
+
+            _window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(ProbePerfModeHost));
+        }
+
+        private void ProbePerfModeHost()
+        {
+            if (_disposed || Interlocked.CompareExchange(ref _perfModeHostProbeState, 1, 0) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                MethodInfo? queryMethod = _honorMenuService!.GetType().GetMethod(
+                    "RequestPerfModeQuery", flags, null, Type.EmptyTypes, null);
+                bool posted = queryMethod?.Invoke(_honorMenuService, null) is bool b && b;
+                Volatile.Write(ref _perfModeHostProbeState, posted ? 3 : 2);
+                DiagnosticLog.Info($"TopBarUiEnhancer PerfMode host probe posted={posted} (timer delay={(posted ? "native" : "short")}).");
+                ApplyPerfModeDelayFastPath(AdaptiveSettingsStore.IsFastSettingsResponseEnabled);
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _perfModeHostProbeState, 0);
+                DiagnosticLog.Warn($"ProbePerfModeHost failed: {ex.Message}");
+            }
+        }
+
+        private void ApplyPerfModeDelayFastPath(bool fastEnabled)
+        {
+            if (_perfModeDelayTimer == null)
+            {
+                return;
+            }
+
+            try
+            {
+                TimeSpan desired = fastEnabled && Volatile.Read(ref _perfModeHostProbeState) == 2
+                    ? TimeSpan.FromMilliseconds(45)
+                    : _origPerfModeDelayInterval;
+                if (_perfModeDelayTimer.Interval != desired)
+                {
+                    _perfModeDelayTimer.Interval = desired;
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void ApplyTopBarPopupButtonClickModes(bool fastEnabled)
+        {
+            if (_topBarPopupButtonOrigClickModes.Count == 0)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<System.Windows.Controls.Primitives.ButtonBase, ClickMode> pair in _topBarPopupButtonOrigClickModes)
+            {
+                try
+                {
+                    ClickMode desired = fastEnabled ? ClickMode.Press : pair.Value;
+                    if (pair.Key.ClickMode != desired)
+                    {
+                        pair.Key.ClickMode = desired;
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private void ApplyHonorClickMode(bool fastEnabled)
+        {
+            if (_honorButton != null)
+            {
+                ClickMode desired = fastEnabled ? ClickMode.Press : _origHonorClickMode;
+                if (_honorButton.ClickMode != desired)
+                {
+                    _honorButton.ClickMode = desired;
+                }
+            }
+
+            if (fastEnabled)
+            {
+                ApplyHonorMenuItemPress();
+                QueueHonorMenuItemPress();
+            }
+            else
+            {
+                RestoreHonorMenuItemClickModes();
+            }
+        }
+
+        private void OnHonorButtonChecked(object sender, RoutedEventArgs e)
+        {
+            if (_disposed || !AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+            {
+                return;
+            }
+
+            ApplyHonorMenuItemPress();
+            QueueHonorMenuItemPress();
+        }
+
+        private void QueueHonorMenuItemPress()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (!_disposed && AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+                {
+                    ApplyHonorMenuItemPress();
+                }
+            }));
+        }
+
+        private void ApplyHonorMenuItemPress()
+        {
+            DependencyObject? root = (DependencyObject?)_honorMenuItemsControl ?? _honorPopupRoot;
+            if (root == null)
+            {
+                return;
+            }
+
+            try
+            {
+                var stack = new Stack<DependencyObject>();
+                stack.Push(root);
+                while (stack.Count > 0)
+                {
+                    DependencyObject current = stack.Pop();
+                    if (current is Button button &&
+                        button.Tag is string itemId &&
+                        string.Equals(itemId, "settings", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!_honorMenuItemOrigClickModes.ContainsKey(button))
+                        {
+                            _honorMenuItemOrigClickModes[button] = button.ClickMode;
+                        }
+                        if (button.ClickMode != ClickMode.Press)
+                        {
+                            button.ClickMode = ClickMode.Press;
+                        }
+                    }
+
+                    int count = 0;
+                    try
+                    {
+                        count = VisualTreeHelper.GetChildrenCount(current);
+                    }
+                    catch
+                    {
+                        count = 0;
+                    }
+                    for (int i = 0; i < count; i++)
+                    {
+                        DependencyObject child = VisualTreeHelper.GetChild(current, i);
+                        if (child != null)
+                        {
+                            stack.Push(child);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"ApplyHonorMenuItemPress failed: {ex.Message}");
+            }
+        }
+
+        private void RestoreHonorMenuItemClickModes()
+        {
+            if (_honorMenuItemOrigClickModes.Count == 0)
+            {
+                return;
+            }
+
+            foreach (KeyValuePair<Button, ClickMode> pair in _honorMenuItemOrigClickModes)
+            {
+                try
+                {
+                    if (pair.Key.ClickMode != pair.Value)
+                    {
+                        pair.Key.ClickMode = pair.Value;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            _honorMenuItemOrigClickModes.Clear();
         }
 
         internal static bool ShouldKeepHostWorkingSetWarm() =>
@@ -545,6 +745,78 @@ namespace TopBarAdaptiveColor
             catch (Exception ex)
             {
                 DiagnosticLog.Warn($"TopBarUiEnhancer popup UI state sync failed: {ex.Message}");
+            }
+        }
+
+        private void OnControlCenterPreArmMouseEnter(object sender, MouseEventArgs e)
+        {
+            PreArmControlCenterRendering();
+        }
+
+        private void OnTopBarPreviewMouseMove(object sender, MouseEventArgs e)
+        {
+            if (_disposed || _controlCenterButton == null || !AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+            {
+                return;
+            }
+
+            try
+            {
+                double width = _window.ActualWidth;
+                if (width <= 0)
+                {
+                    return;
+                }
+
+                Point pos = e.GetPosition(_window);
+                if (pos.X >= width * 0.55 && pos.Y >= 0 && pos.Y <= 80)
+                {
+                    PreArmControlCenterRendering();
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void PreArmControlCenterRendering()
+        {
+            if (_disposed || PreArmControlCenterMessage == 0 || !AdaptiveSettingsStore.IsFastSettingsResponseEnabled)
+            {
+                return;
+            }
+
+            long now = Environment.TickCount64;
+            if (now - _lastControlCenterPreArmTick < 700)
+            {
+                return;
+            }
+            _lastControlCenterPreArmTick = now;
+
+            try
+            {
+                IntPtr hwnd = FindFirstWindowByTitleAnyVisibility(ControlCenterWindowTitle);
+                if (hwnd != IntPtr.Zero)
+                {
+                    _ = PostMessageW(hwnd, PreArmControlCenterMessage, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static IntPtr FindFirstWindowByTitleAnyVisibility(string title)
+        {
+            IntPtr hAfter = IntPtr.Zero;
+            while (true)
+            {
+                IntPtr hWnd = FindWindowExW(IntPtr.Zero, hAfter, null, title);
+                if (hWnd == IntPtr.Zero)
+                {
+                    return IntPtr.Zero;
+                }
+                return hWnd;
             }
         }
 
@@ -1015,7 +1287,6 @@ namespace TopBarAdaptiveColor
             _bridgeCoordinator.Dispose();
             _trayRelay.Dispose();
             _notifAlertTimer?.Stop();
-            AdaptiveSettingsStore.YoyoClawChanged -= OnYoyoClawSettingChanged;
             AdaptiveSettingsStore.NotificationAlertAnimationChanged -= OnNotificationAlertSettingChanged;
             AdaptiveSettingsStore.FastSettingsChanged -= OnFastSettingsChanged;
             AdaptiveSettingsStore.FastNotificationChanged -= OnFastSettingsChanged;
@@ -1033,24 +1304,6 @@ namespace TopBarAdaptiveColor
 
             ClearNotificationAlertVisual();
 
-            if (_yoyoButton != null && _yoyoVisibilityDescriptor != null)
-            {
-                _yoyoVisibilityDescriptor.RemoveValueChanged(_yoyoButton, OnYoyoButtonVisibilityChanged);
-            }
-
-            if (_yoyoButton != null && _yoyoButton.Visibility != _lastHonorYoyoVisibility)
-            {
-                _isSettingYoyoVisibility = true;
-                try
-                {
-                    _yoyoButton.Visibility = _lastHonorYoyoVisibility;
-                }
-                finally
-                {
-                    _isSettingYoyoVisibility = false;
-                }
-            }
-
             SyncFastButtonHook(
                 _controlCenterButton,
                 fastEnabled: false,
@@ -1066,6 +1319,25 @@ namespace TopBarAdaptiveColor
                 _origNotificationClickHandler,
                 _fastNotificationClickHandler,
                 ref _notificationClickHooked);
+
+            if (_controlCenterButton != null)
+            {
+                _controlCenterButton.MouseEnter -= _preArmMouseEnterHandler;
+            }
+            _window.PreviewMouseMove -= OnTopBarPreviewMouseMove;
+
+            if (_honorButtonHooked && _honorButton != null)
+            {
+                _honorButton.Checked -= _honorCheckedHandler;
+                _honorButtonHooked = false;
+            }
+            if (_honorButton != null && _honorButton.ClickMode != _origHonorClickMode)
+            {
+                _honorButton.ClickMode = _origHonorClickMode;
+            }
+            RestoreHonorMenuItemClickModes();
+            ApplyTopBarPopupButtonClickModes(fastEnabled: false);
+            ApplyPerfModeDelayFastPath(fastEnabled: false);
 
             bool noTopBarsLeft;
             lock (LifecycleSync)

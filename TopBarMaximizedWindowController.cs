@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -39,6 +40,8 @@ namespace TopBarAdaptiveColor
         private const uint SwpNoActivate = 0x0010;
         private const uint SwpAsyncWindowPos = 0x4000;
         private const int VkLButton = 0x01;
+        private const uint ProcessQueryInformation = 0x0400;
+        private const int ErrorAccessDenied = 5;
 
         private readonly Window _window;
         private readonly PropertyInfo? _isAnyPopupOpenProp;
@@ -60,6 +63,36 @@ namespace TopBarAdaptiveColor
         private RECT _fallbackWorkRect;
         private bool _fallbackDragActive;
         private bool _disposed;
+        private long _lastDragDiagTick;
+
+        private void LogDragDiag(string reason, DependencyObject? source)
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastDragDiagTick < 800)
+            {
+                return;
+            }
+            _lastDragDiagTick = now;
+            string name = string.Empty;
+            string typeName = source?.GetType().Name ?? "null";
+            FrameworkElement? fe = source as FrameworkElement;
+            if (fe != null)
+            {
+                name = fe.Name ?? string.Empty;
+                DependencyObject? cur = source;
+                for (int i = 0; i < 6 && cur != null && !ReferenceEquals(cur, _window); i++)
+                {
+                    FrameworkElement? cfe = cur as FrameworkElement;
+                    if (cfe != null && !string.IsNullOrEmpty(cfe.Name))
+                    {
+                        name = cfe.Name + "/" + name;
+                        break;
+                    }
+                    cur = VisualTreeHelper.GetParent(cur) ?? LogicalTreeHelper.GetParent(cur);
+                }
+            }
+            DiagnosticLog.Info($"TopBar drag {reason}: sourceType={typeName} sourceName={name} popupOpen={_isAnyPopupOpenProp?.GetValue(_window) }.");
+        }
 
         public TopBarMaximizedWindowController(Window topBarWindow)
         {
@@ -213,6 +246,7 @@ namespace TopBarAdaptiveColor
 
             if (!IsBlankTopBarHit(e.OriginalSource as DependencyObject))
             {
+                LogDragDiag("ignored (non-blank)", e.OriginalSource as DependencyObject);
                 CancelDragArm();
                 return;
             }
@@ -230,6 +264,7 @@ namespace TopBarAdaptiveColor
             IntPtr topBarHwnd = new WindowInteropHelper(_window).Handle;
             if (!TryFindTopMaximizedTarget(topBarHwnd, out IntPtr targetHwnd, out _))
             {
+                LogDragDiag("ignored (no maximized target)", e.OriginalSource as DependencyObject);
                 CancelDragArm();
                 return;
             }
@@ -365,6 +400,8 @@ namespace TopBarAdaptiveColor
             int width = anchored.Right - anchored.Left;
             int height = anchored.Bottom - anchored.Top;
 
+            bool inaccessible = IsTargetWindowInaccessible(targetHwnd);
+
             wp.flags = 0;
             wp.showCmd = SwShowNormal;
             wp.rcNormalPosition = anchored;
@@ -373,6 +410,16 @@ namespace TopBarAdaptiveColor
             if (IsZoomed(targetHwnd))
             {
                 _ = ShowWindow(targetHwnd, SwRestore);
+                if (IsZoomed(targetHwnd))
+                {
+                    // UIPI blocks SetWindowPlacement/ShowWindow/SetWindowPos on a higher-IL (e.g. elevated)
+                    // window, but shell WM_SYSCOMMAND SC_RESTORE is permitted and restores it natively.
+                    _ = PostMessageW(targetHwnd, WmSysCommand, new IntPtr(ScRestore), IntPtr.Zero);
+                    for (int i = 0; i < 25 && IsZoomed(targetHwnd); i++)
+                    {
+                        Thread.Sleep(10);
+                    }
+                }
             }
 
             _ = SetWindowPos(targetHwnd, IntPtr.Zero, anchored.Left, anchored.Top, width, height, SwpNoZOrder | SwpNoActivate);
@@ -381,6 +428,14 @@ namespace TopBarAdaptiveColor
             _lastRestoredTick = Environment.TickCount64;
 
             _ = SetForegroundWindow(targetHwnd);
+
+            if (inaccessible)
+            {
+                // Higher-IL target: dragging in lockstep requires SetWindowPos which UIPI denies, so restore only.
+                DiagnosticLog.Info(
+                    $"Restored elevated maximized hwnd=0x{targetHwnd.ToInt64():X} (restore-only; lockstep drag unavailable across integrity levels).");
+                return;
+            }
 
             // Re-sample cursor right after restore in case a few pixels elapsed, then shift window immediately if needed
             // and start lockstep 125Hz cursor tracking with zero delay.
@@ -397,6 +452,31 @@ namespace TopBarAdaptiveColor
             StartImmediateDrag(targetHwnd, trackingAnchorCursor, startLeft, startTop, mi.rcMonitor, mi.rcWork);
             DiagnosticLog.Info(
                 $"Restored & started lockstep drag hwnd=0x{targetHwnd.ToInt64():X} at ({startLeft},{startTop} {width}x{height}).");
+        }
+
+        private static bool IsTargetWindowInaccessible(IntPtr hwnd)
+        {
+            try
+            {
+                _ = GetWindowThreadProcessId(hwnd, out uint pid);
+                if (pid == 0 || pid == (uint)Environment.ProcessId)
+                {
+                    return false;
+                }
+
+                IntPtr hProc = OpenProcess(ProcessQueryInformation, false, pid);
+                if (hProc == IntPtr.Zero)
+                {
+                    return Marshal.GetLastWin32Error() == ErrorAccessDenied;
+                }
+
+                CloseHandle(hProc);
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private void StartImmediateDrag(
@@ -628,6 +708,15 @@ namespace TopBarAdaptiveColor
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();

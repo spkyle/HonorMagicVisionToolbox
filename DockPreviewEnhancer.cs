@@ -233,14 +233,14 @@ namespace TopBarAdaptiveColor
         /// </summary>
         private void ScheduleKeepPreviewWarmOnHide()
         {
-            if (_disposed || _previewDisposeCtsField == null || !AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+            if (_disposed || _previewDisposeCtsField == null || !AdaptiveSettingsStore.IsDockMotionBoostEnabled)
             {
                 return;
             }
 
             _previewWindow.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
-                if (_disposed || _previewWindow.IsVisible || !AdaptiveSettingsStore.IsDockHighRefreshRateEnabled)
+                if (_disposed || _previewWindow.IsVisible || !AdaptiveSettingsStore.IsDockMotionBoostEnabled)
                 {
                     return;
                 }
@@ -1607,8 +1607,9 @@ namespace TopBarAdaptiveColor
 
             if (!IsVisible)
             {
-                Left = -32000;
-                Top = -32000;
+                WindowStartupLocation = WindowStartupLocation.Manual;
+                Left = SystemParameters.VirtualScreenLeft - 4000.0;
+                Top = SystemParameters.VirtualScreenTop - 4000.0;
                 Width = 1;
                 Height = 1;
                 Show();

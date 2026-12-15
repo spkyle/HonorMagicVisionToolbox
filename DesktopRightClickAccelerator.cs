@@ -897,7 +897,13 @@ namespace TopBarAdaptiveColor
                     ref si,
                     out PROCESS_INFORMATION pi))
                 {
-                    DiagnosticLog.Warn($"Prewarm skipped: CreateProcessWithTokenW(MenuHostNative) failed err={Marshal.GetLastWin32Error()}.");
+                    int tokenErr = Marshal.GetLastWin32Error();
+                    if ((tokenErr == 1314 || tokenErr == 5) && !IsCurrentProcessElevated())
+                    {
+                        DiagnosticLog.Info($"CreateProcessWithTokenW failed err={tokenErr}; retrying MenuHostNative prewarm with current user token.");
+                        return TryLaunchMenuHostWithCurrentToken(exePath, workDir, out launchedPid);
+                    }
+                    DiagnosticLog.Warn($"Prewarm skipped: CreateProcessWithTokenW(MenuHostNative) failed err={tokenErr}.");
                     return false;
                 }
 
@@ -936,6 +942,67 @@ namespace TopBarAdaptiveColor
                 {
                     CloseHandle(hDesktopProc);
                 }
+            }
+        }
+
+        private static bool IsCurrentProcessElevated()
+        {
+            try
+            {
+                using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                {
+                    var principal = new System.Security.Principal.WindowsPrincipal(identity);
+                    return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryLaunchMenuHostWithCurrentToken(string exePath, string? workDir, out uint launchedPid)
+        {
+            launchedPid = 0;
+            try
+            {
+                var cmdLine = new StringBuilder($"\"{exePath}\"");
+                var si = new STARTUPINFOW
+                {
+                    cb = Marshal.SizeOf<STARTUPINFOW>(),
+                    lpDesktop = @"winsta0\default"
+                };
+                if (!CreateProcessW(
+                    exePath,
+                    cmdLine,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    false,
+                    0,
+                    IntPtr.Zero,
+                    workDir,
+                    ref si,
+                    out PROCESS_INFORMATION pi))
+                {
+                    DiagnosticLog.Warn($"Prewarm skipped: CreateProcessW(MenuHostNative) failed err={Marshal.GetLastWin32Error()}.");
+                    return false;
+                }
+
+                launchedPid = pi.dwProcessId;
+                if (pi.hThread != IntPtr.Zero)
+                {
+                    CloseHandle(pi.hThread);
+                }
+                if (pi.hProcess != IntPtr.Zero)
+                {
+                    CloseHandle(pi.hProcess);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"TryLaunchMenuHostWithCurrentToken exception: {ex.Message}");
+                return false;
             }
         }
 
@@ -1375,6 +1442,19 @@ namespace TopBarAdaptiveColor
             IntPtr lpEnvironment,
             string? lpCurrentDirectory,
             [In] ref STARTUPINFOW lpStartupInfo,
+            out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcessW(
+            string? lpApplicationName,
+            StringBuilder lpCommandLine,
+            IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes,
+            bool bInheritHandles,
+            uint dwCreationFlags,
+            IntPtr lpEnvironment,
+            string? lpCurrentDirectory,
+            ref STARTUPINFOW lpStartupInfo,
             out PROCESS_INFORMATION lpProcessInformation);
 
         [DllImport("userenv.dll", SetLastError = true)]

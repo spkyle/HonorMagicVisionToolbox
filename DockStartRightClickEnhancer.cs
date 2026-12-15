@@ -317,24 +317,72 @@ namespace TopBarAdaptiveColor
             {
             }
 
-            DiagnosticLog.Info($"DockStartRightClickEnhancer: opening native Windows Start menu (Win+X) via {source}.");
+            // Attempt the foreground hand-off immediately while the physical click input is freshest;
+            // Windows silently drops SendInput destined for a higher-IL foreground window (UIPI).
+            if (dockHwnd != IntPtr.Zero)
+            {
+                TryPromoteForegroundQuick(dockHwnd);
+            }
+
+            DiagnosticLog.Info(
+                $"DockStartRightClickEnhancer: opening native Windows Start menu (Win+X) via {source} (dockHwnd=0x{dockHwnd.ToInt64():X}).");
             ThreadPool.UnsafeQueueUserWorkItem(_ => SendWinXChordOnWorker(dockHwnd), null);
         }
 
-        private static void SendWinXChordOnWorker(IntPtr dockHwnd)
+        private void TryPromoteForegroundQuick(IntPtr dockHwnd)
+        {
+            try
+            {
+                if (IsCurrentProcessElevated())
+                {
+                    return;
+                }
+
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero)
+                {
+                    return;
+                }
+
+                uint fgPid;
+                _ = GetWindowThreadProcessId(fg, out fgPid);
+                if (fgPid == 0 || fgPid == (uint)Environment.ProcessId || !IsPidInaccessible(fgPid))
+                {
+                    return;
+                }
+
+                _ = SetForegroundWindow(dockHwnd);
+            }
+            catch
+            {
+            }
+        }
+
+        private void SendWinXChordOnWorker(IntPtr dockHwnd)
         {
             try
             {
                 // Wait briefly until the physical right mouse button is released so Explorer's Win+X menu
                 // does not immediately misinterpret a lingering RMB state.
-                for (int i = 0; i < 30; i++)
+                for (int i = 0; i < 100; i++)
                 {
                     if ((GetAsyncKeyState(VkRButton) & 0x8000) == 0)
                     {
                         break;
                     }
-                    Thread.Sleep(10);
+                    Thread.Sleep(2);
                 }
+
+                uint selfPid = (uint)Environment.ProcessId;
+                bool elevated = IsCurrentProcessElevated();
+                IntPtr fgBefore = GetForegroundWindow();
+                uint fgBeforePid = 0;
+                if (fgBefore != IntPtr.Zero)
+                {
+                    _ = GetWindowThreadProcessId(fgBefore, out fgBeforePid);
+                }
+                bool fgForeign = fgBeforePid != 0 && fgBeforePid != selfPid;
+                bool fgInaccessible = fgForeign && IsForegroundWindowInaccessible();
 
                 // Grant Shell / Explorer foreground permission so the native Win+X popup receives keyboard focus immediately.
                 _ = AllowSetForegroundWindow(AsfwAny);
@@ -348,21 +396,98 @@ namespace TopBarAdaptiveColor
                     }
                 }
 
-                // If magictaskbar-ui is currently running at Medium IL (e.g. restarted via explorer.exe) while
-                // an elevated Admin window owns the foreground, UIPI can block SendInput to that foreground window.
-                // Move focus briefly to our just-clicked Dock window (or Progman) so SendInput reaches win32k cleanly.
-                if (!IsCurrentProcessElevated() && IsForegroundWindowInaccessible())
+                // UIPI silently discards SendInput targeting a higher-IL foreground window (e.g. an elevated terminal)
+                // while still reporting all events as inserted. Move foreground to a dock window of our own process first,
+                // retrying briefly because the foreground hand-off permission can lag behind the physical click.
+                if (!elevated && fgForeign && fgInaccessible)
                 {
                     IntPtr fallbackTarget = dockHwnd != IntPtr.Zero ? dockHwnd : FindWindowW("Progman", null);
                     if (fallbackTarget != IntPtr.Zero)
                     {
-                        _ = SetForegroundWindow(fallbackTarget);
-                        Thread.Sleep(15);
+                        bool setOk = false;
+                        bool setOkUi = false;
+                        IntPtr fgAfter = fgBefore;
+                        uint fgAfterPid = fgBeforePid;
+                        int attempt = 0;
+                        long deadline = Environment.TickCount64 + 700;
+                        while (true)
+                        {
+                            attempt++;
+                            if ((attempt & 1) == 1)
+                            {
+                                if (SetForegroundWindow(fallbackTarget))
+                                {
+                                    setOk = true;
+                                }
+                            }
+                            else
+                            {
+                                int variant = (attempt / 2) % 3;
+                                if (variant == 0)
+                                {
+                                    try
+                                    {
+                                        if (_dockWindow.Dispatcher.Invoke(
+                                            () => SetForegroundWindow(fallbackTarget),
+                                            DispatcherPriority.Send))
+                                        {
+                                            setOkUi = true;
+                                        }
+                                    }
+                                    catch
+                                    {
+                                    }
+                                }
+                                else if (variant == 1)
+                                {
+                                    AttachForegroundThreadAndActivate(fallbackTarget);
+                                }
+                                else
+                                {
+                                    try
+                                    {
+                                        SwitchToThisWindow(fallbackTarget, true);
+                                    }
+                                    catch
+                                    {
+                                    }
+                                }
+                            }
+
+                            fgAfter = GetForegroundWindow();
+                            fgAfterPid = 0;
+                            if (fgAfter != IntPtr.Zero)
+                            {
+                                _ = GetWindowThreadProcessId(fgAfter, out fgAfterPid);
+                            }
+
+                            bool ownForeground = fgAfterPid == selfPid;
+                            bool accessibleForeground = fgAfterPid != 0 && !IsPidInaccessible(fgAfterPid);
+                            if (ownForeground || accessibleForeground)
+                            {
+                                break;
+                            }
+                            if (attempt >= 14 || Environment.TickCount64 >= deadline)
+                            {
+                                break;
+                            }
+                            Thread.Sleep(12);
+                        }
+
+                        DiagnosticLog.Info(
+                            $"DockStartRightClickEnhancer: foreground handoff selfPid={selfPid} elevated={elevated} fgBefore=0x{fgBefore.ToInt64():X}(pid={fgBeforePid}) attempts={attempt} setOk={setOk} setOkUi={setOkUi} target=0x{fallbackTarget.ToInt64():X} fgAfter=0x{fgAfter.ToInt64():X}(pid={fgAfterPid}) ownForeground={fgAfterPid == selfPid}.");
                     }
+                }
+                else
+                {
+                    DiagnosticLog.Info(
+                        $"DockStartRightClickEnhancer: foreground state selfPid={selfPid} elevated={elevated} fg=0x{fgBefore.ToInt64():X}(pid={fgBeforePid}) foreign={fgForeign} inaccessible={fgInaccessible}.");
                 }
 
                 ushort lwinScan = (ushort)MapVirtualKeyW(VkLWin, 0);
                 ushort xScan = (ushort)MapVirtualKeyW(VkX, 0);
+
+                int popupsBefore = CountWinXPopups();
 
                 INPUT[] downInputs =
                 {
@@ -390,11 +515,80 @@ namespace TopBarAdaptiveColor
                     DiagnosticLog.Warn(
                         $"DockStartRightClickEnhancer: SendInput(Win+X) partial/failed down={sentDown}(err={downErr}) up={sentUp}(err={upErr}) cbSize={inputSize}.");
                 }
+
+                Thread.Sleep(250);
+                int popupsAfter = CountWinXPopups();
+                DiagnosticLog.Info(
+                    $"DockStartRightClickEnhancer: Win+X sent down={sentDown}/{downInputs.Length} up={sentUp}/{upInputs.Length} popupsBefore={popupsBefore} popupsAfter={popupsAfter}.");
             }
             catch (Exception ex)
             {
                 DiagnosticLog.Warn($"DockStartRightClickEnhancer: SendWinXChordOnWorker failed: {ex.Message}");
             }
+        }
+
+        private static void AttachForegroundThreadAndActivate(IntPtr target)
+        {
+            uint curTid = GetCurrentThreadId();
+            IntPtr fg = GetForegroundWindow();
+            uint fgTid = 0;
+            if (fg != IntPtr.Zero)
+            {
+                uint fgPid;
+                fgTid = GetWindowThreadProcessId(fg, out fgPid);
+            }
+
+            bool attached = false;
+            try
+            {
+                if (fgTid != 0 && curTid != fgTid)
+                {
+                    attached = AttachThreadInput(curTid, fgTid, true);
+                }
+                _ = BringWindowToTop(target);
+                _ = SetForegroundWindow(target);
+                _ = SetFocus(target);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                if (attached && fgTid != 0)
+                {
+                    try
+                    {
+                        _ = AttachThreadInput(curTid, fgTid, false);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private static int CountWinXPopups()
+        {
+            int count = 0;
+            try
+            {
+                EnumWindows((h, l) =>
+                {
+                    if (IsWindowVisible(h))
+                    {
+                        var sb = new System.Text.StringBuilder(128);
+                        if (GetClassNameW(h, sb, sb.Capacity) > 0 && sb.ToString().Contains("Xaml_WindowedPopupClass", StringComparison.Ordinal))
+                        {
+                            count++;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch
+            {
+            }
+            return count;
         }
 
         private static bool IsCurrentProcessElevated()
@@ -410,6 +604,23 @@ namespace TopBarAdaptiveColor
             }
         }
 
+        private static bool IsPidInaccessible(uint pid)
+        {
+            if (pid == 0 || pid == (uint)Environment.ProcessId)
+            {
+                return false;
+            }
+
+            IntPtr hProc = OpenProcess(ProcessQueryInformation, false, pid);
+            if (hProc == IntPtr.Zero)
+            {
+                return Marshal.GetLastWin32Error() == ErrorAccessDenied;
+            }
+
+            CloseHandle(hProc);
+            return false;
+        }
+
         private static bool IsForegroundWindowInaccessible()
         {
             IntPtr fg = GetForegroundWindow();
@@ -419,19 +630,7 @@ namespace TopBarAdaptiveColor
             }
 
             _ = GetWindowThreadProcessId(fg, out uint fgPid);
-            if (fgPid == 0 || fgPid == (uint)Environment.ProcessId)
-            {
-                return false;
-            }
-
-            IntPtr hProc = OpenProcess(ProcessQueryInformation, false, fgPid);
-            if (hProc == IntPtr.Zero)
-            {
-                return Marshal.GetLastWin32Error() == ErrorAccessDenied;
-            }
-
-            CloseHandle(hProc);
-            return false;
+            return IsPidInaccessible(fgPid);
         }
 
         private static INPUT CreateKeyboardInput(ushort vk, ushort scan, uint flags)
@@ -561,6 +760,32 @@ namespace TopBarAdaptiveColor
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetFocus(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassNameW(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
 
         #endregion
     }

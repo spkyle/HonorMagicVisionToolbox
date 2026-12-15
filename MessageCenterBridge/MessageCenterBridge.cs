@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -252,6 +253,7 @@ namespace MessageCenterBridge
         private static readonly Dictionary<IntPtr, Window> HookedWindows = new Dictionary<IntPtr, Window>();
         private static readonly HashSet<Window> HookedInputWindows = new HashSet<Window>();
         private static readonly HashSet<Button> HookedClearButtons = new HashSet<Button>();
+        private static readonly HashSet<UIElement> HookedClearElements = new HashSet<UIElement>();
         private static readonly HashSet<FrameworkElement> HookedCards = new HashSet<FrameworkElement>();
         private static readonly Dictionary<string, BridgedNotificationRecord> ActiveRecords = new Dictionary<string, BridgedNotificationRecord>(StringComparer.Ordinal);
         private static readonly Dictionary<string, long> InjectedEpisodeByGuid = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -456,6 +458,13 @@ namespace MessageCenterBridge
 
                 for (int i = 0; i < windows.Count; i++)
                 {
+                    try
+                    {
+                        HookClearButton(windows[i]);
+                    }
+                    catch
+                    {
+                    }
                     WalkAndAttachCards(windows[i]);
                 }
             }
@@ -513,12 +522,34 @@ namespace MessageCenterBridge
                 return;
             }
 
-            Button btn = fe as Button;
-            if (btn != null && (string.Equals(btn.Name, "ClearButton", StringComparison.Ordinal) ||
-                                string.Equals(btn.Name, "ClearAllButton", StringComparison.Ordinal)))
+            if (fe != null && (string.Equals(fe.Name, "ClearButton", StringComparison.Ordinal) ||
+                                string.Equals(fe.Name, "ClearAllButton", StringComparison.Ordinal) ||
+                                string.Equals(fe.Name, "clearAllButton", StringComparison.Ordinal)))
             {
-                AttachClearButton(btn);
+                if (fe.Name != "clearAllButton" || FindAncestorByTypeName(fe, "GroupTipsMessage") != null)
+                {
+                    AttachClearElement(fe);
+                }
             }
+        }
+
+        private static DependencyObject FindAncestorByTypeName(DependencyObject d, string typeNameSuffix)
+        {
+            DependencyObject cur = d != null ? VisualTreeHelper.GetParent(d) : null;
+            for (int i = 0; i < 30 && cur != null; i++)
+            {
+                if (cur.GetType().Name.EndsWith(typeNameSuffix, StringComparison.Ordinal))
+                {
+                    return cur;
+                }
+                DependencyObject next = VisualTreeHelper.GetParent(cur);
+                if (next == null)
+                {
+                    next = LogicalTreeHelper.GetParent(cur);
+                }
+                cur = next;
+            }
+            return null;
         }
 
         private static void EnsureReflectionInitialized()
@@ -635,6 +666,21 @@ namespace MessageCenterBridge
             {
                 SyncFromDiskOnUiThread();
             }
+            else if (msg == 0x0006 && ((((long)wParam) & 0xFFFF) == 0))
+            {
+                // WM_ACTIVATE(WA_INACTIVE): the top bar toggle sends this to close the panel.
+                // Official MessageCenterUI may ignore it when the flyout was not the active window
+                // (e.g. an elevated app owns the foreground); schedule a fallback force-hide.
+                Window w;
+                lock (Sync)
+                {
+                    HookedWindows.TryGetValue(hwnd, out w);
+                }
+                if (w != null)
+                {
+                    MessageCenterWindowOptimizer.NotifyDeactivated(w);
+                }
+            }
 
             return IntPtr.Zero;
         }
@@ -648,7 +694,27 @@ namespace MessageCenterBridge
                 Button btn = clearBtnField != null ? clearBtnField.GetValue(w) as Button : null;
                 if (btn != null)
                 {
-                    AttachClearButton(btn);
+                    AttachClearElement(btn);
+                }
+
+                UIElement clearAll = null;
+                FieldInfo gtmField = w.GetType().GetField("groupTipsMessage", flags);
+                DependencyObject group = gtmField != null ? gtmField.GetValue(w) as DependencyObject : null;
+                if (group == null)
+                {
+                    group = FindVisualByTypeName(w, "GroupTipsMessage");
+                }
+                if (group != null)
+                {
+                    clearAll = FindClearAllButton(group);
+                }
+                if (clearAll == null && group != null)
+                {
+                    clearAll = FindClearAllButton(group);
+                }
+                if (clearAll != null)
+                {
+                    AttachClearElement(clearAll);
                 }
             }
             catch
@@ -657,28 +723,83 @@ namespace MessageCenterBridge
             }
         }
 
-        private static void AttachClearButton(Button btn)
+        private static DependencyObject FindVisualByTypeName(DependencyObject root, string typeNameSuffix)
         {
-            if (btn == null)
+            if (root == null)
+            {
+                return null;
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                if (child != null && child.GetType().Name.EndsWith(typeNameSuffix, StringComparison.Ordinal))
+                {
+                    return child;
+                }
+                DependencyObject nested = FindVisualByTypeName(child, typeNameSuffix);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+            return null;
+        }
+
+        private static UIElement FindClearAllButton(DependencyObject root)
+        {
+            if (root == null)
+            {
+                return null;
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                FrameworkElement fe = child as FrameworkElement;
+                if (fe != null)
+                {
+                    if (string.Equals(fe.Name, "clearAllButton", StringComparison.Ordinal) ||
+                        string.Equals(System.Windows.Automation.AutomationProperties.GetAutomationId(fe), "clearAllButton", StringComparison.Ordinal))
+                    {
+                        return fe;
+                    }
+                }
+                UIElement nested = FindClearAllButton(child);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+            return null;
+        }
+
+        private static void AttachClearElement(UIElement el)
+        {
+            if (el == null)
             {
                 return;
             }
 
             lock (Sync)
             {
-                if (!HookedClearButtons.Add(btn))
+                if (!HookedClearElements.Add(el))
                 {
                     return;
                 }
             }
 
-            btn.PreviewMouseLeftButtonUp += OnClearAllPreviewMouseLeftButtonUp;
+            el.AddHandler(UIElement.PreviewMouseLeftButtonUpEvent, new MouseButtonEventHandler(OnClearAllPreviewMouseLeftButtonUp), true);
+            BridgeLog.Info("Hooked clear-all button: type=" + el.GetType().Name + " name=" + (el as FrameworkElement != null ? ((FrameworkElement)el).Name : string.Empty));
         }
 
         private static void OnClearAllPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
             try
             {
+                BridgeLog.Info("Clear-all button clicked; dismissing bridged cards.");
                 DismissAllBridgedCards("dismiss");
             }
             catch (Exception ex)
@@ -1745,11 +1866,25 @@ namespace MessageCenterBridge
             "\"fast_open_idle_memory_trim\"\\s*:\\s*(true|false)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+        private static readonly Regex ResponseSpeedOptimizationRegex = new Regex(
+            "\"response_speed_optimization\"\\s*:\\s*(true|false)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex HideYoyoClawBannerRegex = new Regex(
+            "\"hide_yoyoclaw_banner\"\\s*:\\s*(true|false)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex HideRecentClipboardRegex = new Regex(
+            "\"hide_recent_clipboard\"\\s*:\\s*(true|false)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
         private static readonly object Sync = new object();
         private static DateTime _lastWriteUtc = DateTime.MinValue;
         private static bool _cachedEnabled = true;
         private static bool _cachedSoftwareRendering = true;
         private static bool _cachedIdleTrim = true;
+        private static bool _cachedHideYoyoClawBanner = true;
+        private static bool _cachedHideRecentClipboard = true;
 
         public static void InvalidateCache()
         {
@@ -1797,6 +1932,24 @@ namespace MessageCenterBridge
             }
         }
 
+        public static bool IsHideYoyoClawBannerEnabled()
+        {
+            EnsureLoaded();
+            lock (Sync)
+            {
+                return _cachedHideYoyoClawBanner;
+            }
+        }
+
+        public static bool IsHideRecentClipboardEnabled()
+        {
+            EnsureLoaded();
+            lock (Sync)
+            {
+                return _cachedHideRecentClipboard;
+            }
+        }
+
         private static bool ParseFlag(string text, Regex regex, bool defaultValue)
         {
             Match m = regex.Match(text);
@@ -1805,6 +1958,16 @@ namespace MessageCenterBridge
                 return defaultValue;
             }
             return string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ParseFlagWithFallback(string text, Regex primary, Regex legacy, bool defaultValue)
+        {
+            Match m = primary.Match(text);
+            if (m.Success)
+            {
+                return string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            return ParseFlag(text, legacy, defaultValue);
         }
 
         private static void EnsureLoaded()
@@ -1818,6 +1981,8 @@ namespace MessageCenterBridge
                         _cachedEnabled = true;
                         _cachedSoftwareRendering = true;
                         _cachedIdleTrim = true;
+                        _cachedHideYoyoClawBanner = true;
+                        _cachedHideRecentClipboard = true;
                         _lastWriteUtc = DateTime.MinValue;
                     }
                     return;
@@ -1832,9 +1997,11 @@ namespace MessageCenterBridge
                     }
 
                     string text = File.ReadAllText(ConfigPath, Encoding.UTF8);
-                    _cachedEnabled = ParseFlag(text, FastNotifRegex, true);
-                    _cachedSoftwareRendering = ParseFlag(text, SoftwareRenderingRegex, true);
-                    _cachedIdleTrim = ParseFlag(text, IdleTrimRegex, true);
+                    _cachedEnabled = ParseFlagWithFallback(text, ResponseSpeedOptimizationRegex, FastNotifRegex, true);
+                    _cachedSoftwareRendering = ParseFlagWithFallback(text, ResponseSpeedOptimizationRegex, SoftwareRenderingRegex, true);
+                    _cachedIdleTrim = ParseFlagWithFallback(text, ResponseSpeedOptimizationRegex, IdleTrimRegex, true);
+                    _cachedHideYoyoClawBanner = ParseFlag(text, HideYoyoClawBannerRegex, true);
+                    _cachedHideRecentClipboard = ParseFlag(text, HideRecentClipboardRegex, true);
                     _lastWriteUtc = mtime;
                 }
             }
@@ -1845,6 +2012,8 @@ namespace MessageCenterBridge
                     _cachedEnabled = true;
                     _cachedSoftwareRendering = true;
                     _cachedIdleTrim = true;
+                    _cachedHideYoyoClawBanner = true;
+                    _cachedHideRecentClipboard = true;
                 }
             }
         }
@@ -1918,6 +2087,30 @@ namespace MessageCenterBridge
         private FileSystemWatcher _configWatcher;
         private Timer _startupUnlimitTimer;
         private DispatcherTimer _idleTrimTimer;
+        private FrameworkElement _yoyoClawCard;
+        private DependencyPropertyDescriptor _yoyoClawCardVisibilityDescriptor;
+        private Visibility _lastHonorYoyoCardVisibility = Visibility.Visible;
+        private bool _isSettingYoyoCardVisibility;
+        private bool _yoyoCardHiddenLogged;
+        private FrameworkElement _clipboardGroup;
+        private DependencyPropertyDescriptor _clipboardGroupVisibilityDescriptor;
+        private Visibility _lastHonorClipboardVisibility = Visibility.Visible;
+        private bool _isSettingClipboardVisibility;
+        private Border _clipboardFoldHeader;
+        private Panel _clipboardFoldHostPanel;
+        private MouseButtonEventHandler _clipboardFoldClickHandler;
+        private Border _clipboardCollapsePill;
+        private MouseButtonEventHandler _clipboardCollapsePillClickHandler;
+        private bool _clipboardUserExpanded;
+        private bool _clipboardFoldLogged;
+        private TextBlock _clipboardOfficialTitle;
+        private MouseButtonEventHandler _clipboardOfficialTitleClickHandler;
+        private bool _clipboardClearAlignedLogged;
+        private static bool _renderProbeHooked;
+        private static long _renderProbeFrames;
+        private static long _renderProbeWindowStart;
+        private static int _visibleOptimizerWindows;
+        private bool _countedAsVisible;
 
         private MessageCenterWindowOptimizer(Window window)
         {
@@ -1941,56 +2134,56 @@ namespace MessageCenterBridge
                 _postStorageMessageMethod = uiCommonType.GetMethod("PostStorageMessage", flags);
             }
 
+            _windowHideTimeField = winType.GetField("windowHideTime", flags);
+            _lastSecondOpenTimeField = winType.GetField("lastSecondOpenTime", flags);
+            _isWindowHidingField = winType.GetField("isWindowHiding", flags);
+            _hideCompletionHandledField = winType.GetField("hideCompletionHandled", flags);
+            _providerField = winType.GetField("_provider", flags);
+            _groupTipsMessageField = winType.GetField("groupTipsMessage", flags);
+
+            FieldInfo hfField = winType.GetField("hideFallbackTimer", flags);
+            if (hfField != null)
+            {
+                _hideFallbackTimer = hfField.GetValue(_window) as DispatcherTimer;
+            }
+
+            FieldInfo ihField = winType.GetField("inactiveHideTimer", flags);
+            if (ihField != null)
+            {
+                _inactiveHideTimer = ihField.GetValue(_window) as DispatcherTimer;
+            }
+
+            MethodInfo hfTickMethod = winType.GetMethod("HideFallbackTimer_Tick", flags);
+            if (_hideFallbackTimer != null && hfTickMethod != null)
+            {
+                _origHideFallbackTickDelegate = (EventHandler)Delegate.CreateDelegate(
+                    typeof(EventHandler), _window, hfTickMethod, false);
+            }
+
+            object prov = _providerField != null ? _providerField.GetValue(_window) : null;
+            _providerObj = prov;
+            if (prov != null)
+            {
+                _hideProviderMethod = prov.GetType().GetMethod("HideWindow", flags);
+            }
+
+            Type gtmType = entryAsm.GetType("MessageCenterUI.View.Controls.GroupTipsMessage");
+            if (gtmType != null)
+            {
+                _syncRespToTipsPluginMethod = gtmType.GetMethod("SyncRespToTipsPlugin", flags);
+            }
+
+            Type cvmType = entryAsm.GetType("MessageCenterUI.ViewModel.CommonVM");
+            Type replyEnumType = entryAsm.GetType("MessageCenterUI.ViewModel.CommonVM+WND_UI_REPLY_EVENT");
+            if (cvmType != null && replyEnumType != null)
+            {
+                _commonVmGetInstanceMethod = cvmType.GetMethod("GetInstance", BindingFlags.Public | BindingFlags.Static);
+                _commonVmSetUiReplyMethod = cvmType.GetMethod("SetUIReply", flags);
+                _statusChangeReplyEventVal = Enum.ToObject(replyEnumType, 0);
+            }
+
             if (_isMainWindowAi)
             {
-                _windowHideTimeField = winType.GetField("windowHideTime", flags);
-                _lastSecondOpenTimeField = winType.GetField("lastSecondOpenTime", flags);
-                _isWindowHidingField = winType.GetField("isWindowHiding", flags);
-                _hideCompletionHandledField = winType.GetField("hideCompletionHandled", flags);
-                _providerField = winType.GetField("_provider", flags);
-                _groupTipsMessageField = winType.GetField("groupTipsMessage", flags);
-
-                FieldInfo hfField = winType.GetField("hideFallbackTimer", flags);
-                if (hfField != null)
-                {
-                    _hideFallbackTimer = hfField.GetValue(_window) as DispatcherTimer;
-                }
-
-                FieldInfo ihField = winType.GetField("inactiveHideTimer", flags);
-                if (ihField != null)
-                {
-                    _inactiveHideTimer = ihField.GetValue(_window) as DispatcherTimer;
-                }
-
-                MethodInfo hfTickMethod = winType.GetMethod("HideFallbackTimer_Tick", flags);
-                if (_hideFallbackTimer != null && hfTickMethod != null)
-                {
-                    _origHideFallbackTickDelegate = (EventHandler)Delegate.CreateDelegate(
-                        typeof(EventHandler), _window, hfTickMethod, false);
-                }
-
-                object prov = _providerField != null ? _providerField.GetValue(_window) : null;
-                _providerObj = prov;
-                if (prov != null)
-                {
-                    _hideProviderMethod = prov.GetType().GetMethod("HideWindow", flags);
-                }
-
-                Type gtmType = entryAsm.GetType("MessageCenterUI.View.Controls.GroupTipsMessage");
-                if (gtmType != null)
-                {
-                    _syncRespToTipsPluginMethod = gtmType.GetMethod("SyncRespToTipsPlugin", flags);
-                }
-
-                Type cvmType = entryAsm.GetType("MessageCenterUI.ViewModel.CommonVM");
-                Type replyEnumType = entryAsm.GetType("MessageCenterUI.ViewModel.CommonVM+WND_UI_REPLY_EVENT");
-                if (cvmType != null && replyEnumType != null)
-                {
-                    _commonVmGetInstanceMethod = cvmType.GetMethod("GetInstance", BindingFlags.Public | BindingFlags.Static);
-                    _commonVmSetUiReplyMethod = cvmType.GetMethod("SetUIReply", flags);
-                    _statusChangeReplyEventVal = Enum.ToObject(replyEnumType, 0);
-                }
-
                 _slideInStoryboard = _window.Resources["SlideInAnimation"] as Storyboard;
                 if (_slideInStoryboard != null)
                 {
@@ -2015,6 +2208,30 @@ namespace MessageCenterBridge
             AttachCompHolderIfAvailable();
             _window.IsVisibleChanged += OnWindowIsVisibleChanged;
             _window.Closed += OnWindowClosed;
+            UpdateVisibleTracking();
+
+            try
+            {
+                bool hasSlideIn = false;
+                bool hasSlideOut = false;
+                try { hasSlideIn = _window.Resources.Contains("SlideInAnimation"); } catch { }
+                try { hasSlideOut = _window.Resources.Contains("SlideOutAnimation"); } catch { }
+                BridgeLog.Info(
+                    "Optimizer diag: type=" + winType.FullName +
+                    " hwnd=0x" + new WindowInteropHelper(_window).Handle.ToString("X") +
+                    " visible=" + _window.IsVisible +
+                    " providerField=" + (_providerField != null) +
+                    " hideProvider=" + (_hideProviderMethod != null) +
+                    " hideWnd=" + (winType.GetMethod("HideWnd", flags) != null) +
+                    " slideInRes=" + hasSlideIn +
+                    " slideOutRes=" + hasSlideOut +
+                    " isWindowHiding=" + (_isWindowHidingField != null) +
+                    " hideCompletionHandled=" + (_hideCompletionHandledField != null) +
+                    " groupTipsMessage=" + (_groupTipsMessageField != null));
+            }
+            catch
+            {
+            }
 
             if (_isMainWindowAi && _window.Dispatcher != null)
             {
@@ -2026,6 +2243,7 @@ namespace MessageCenterBridge
             }
 
             StartConfigWatcher();
+            EnsureRenderProbe();
             ApplyLiveSettings();
 
             if (BridgePerfConfig.IsFastNotificationEnabled())
@@ -2060,13 +2278,39 @@ namespace MessageCenterBridge
             BridgeLog.Info("MessageCenterWindowOptimizer attached to " + winType.Name + " (fast=" + BridgePerfConfig.IsFastNotificationEnabled() + ").");
         }
 
+        private void UpdateVisibleTracking()
+        {
+            bool visible = _window != null && _window.IsVisible;
+            if (visible == _countedAsVisible)
+            {
+                return;
+            }
+
+            _countedAsVisible = visible;
+            if (visible)
+            {
+                Interlocked.Increment(ref _visibleOptimizerWindows);
+            }
+            else
+            {
+                Interlocked.Decrement(ref _visibleOptimizerWindows);
+            }
+        }
+
         internal static void ApplyConfiguredRenderMode()
         {
             try
             {
-                RenderMode desired = (BridgePerfConfig.IsFastNotificationEnabled() && BridgePerfConfig.IsSoftwareRenderingEnabled())
-                    ? RenderMode.SoftwareOnly
-                    : RenderMode.Default;
+                // While fast response is enabled keep hardware acceleration permanently so the first
+                // notification open never pays the ~300ms SoftwareOnly -> Default render rebuild penalty.
+                // When fast response is off, still honor the hidden software-rendering memory option.
+                RenderMode desired = RenderMode.Default;
+                if (!BridgePerfConfig.IsFastNotificationEnabled() && BridgePerfConfig.IsSoftwareRenderingEnabled())
+                {
+                    desired = Volatile.Read(ref _visibleOptimizerWindows) > 0
+                        ? RenderMode.Default
+                        : RenderMode.SoftwareOnly;
+                }
                 if (RenderOptions.ProcessRenderMode != desired)
                 {
                     RenderOptions.ProcessRenderMode = desired;
@@ -2099,6 +2343,8 @@ namespace MessageCenterBridge
         private void ApplyLiveSettings()
         {
             ApplyConfiguredRenderMode();
+            ApplyYoyoClawBannerVisibility();
+            ApplyRecentClipboardVisibility();
             bool fast = BridgePerfConfig.IsFastNotificationEnabled();
 
             if (_origContentRenderedDelegate != null)
@@ -2192,6 +2438,930 @@ namespace MessageCenterBridge
             }
 
             SyncIdleTrimTimer();
+        }
+
+        private void TryResolveYoyoClawCard()
+        {
+            if (_yoyoClawCard != null)
+            {
+                return;
+            }
+
+            try
+            {
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+                FieldInfo field = _window.GetType().GetField("yoyoClawCard", flags);
+                if (field != null)
+                {
+                    _yoyoClawCard = field.GetValue(_window) as FrameworkElement;
+                }
+
+                if (_yoyoClawCard == null)
+                {
+                    _yoyoClawCard = FindYoyoClawCardInVisualTree(_window);
+                }
+
+                if (_yoyoClawCard != null)
+                {
+                    _lastHonorYoyoCardVisibility = _yoyoClawCard.Visibility;
+                    _yoyoClawCardVisibilityDescriptor = DependencyPropertyDescriptor.FromProperty(
+                        UIElement.VisibilityProperty, _yoyoClawCard.GetType());
+                    if (_yoyoClawCardVisibilityDescriptor != null)
+                    {
+                        _yoyoClawCardVisibilityDescriptor.AddValueChanged(_yoyoClawCard, OnYoyoClawCardVisibilityChanged);
+                    }
+                    BridgeLog.Info("Located notification-center YOYOClaw banner card (type=" + _yoyoClawCard.GetType().FullName + ").");
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("TryResolveYoyoClawCard failed: " + ex.Message);
+            }
+        }
+
+        private static FrameworkElement FindYoyoClawCardInVisualTree(DependencyObject root)
+        {
+            if (root == null)
+            {
+                return null;
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                FrameworkElement fe = child as FrameworkElement;
+                if (fe != null &&
+                    (string.Equals(fe.Name, "yoyoClawCard", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(fe.GetType().FullName, "MessageCenterUI.View.Controls.YOYOClawCard", StringComparison.Ordinal)))
+                {
+                    return fe;
+                }
+
+                FrameworkElement nested = FindYoyoClawCardInVisualTree(child);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+
+            return null;
+        }
+
+        private void OnYoyoClawCardVisibilityChanged(object sender, EventArgs e)
+        {
+            if (_yoyoClawCard == null || _isSettingYoyoCardVisibility)
+            {
+                return;
+            }
+
+            _lastHonorYoyoCardVisibility = _yoyoClawCard.Visibility;
+            if (BridgePerfConfig.IsHideYoyoClawBannerEnabled() && _yoyoClawCard.Visibility != Visibility.Collapsed)
+            {
+                ApplyYoyoClawBannerVisibility();
+            }
+        }
+
+        private void ApplyYoyoClawBannerVisibility()
+        {
+            TryResolveYoyoClawCard();
+            if (_yoyoClawCard == null)
+            {
+                return;
+            }
+
+            bool hide = BridgePerfConfig.IsHideYoyoClawBannerEnabled();
+            Visibility target = hide ? Visibility.Collapsed : _lastHonorYoyoCardVisibility;
+            if (_yoyoClawCard.Visibility == target)
+            {
+                return;
+            }
+
+            _isSettingYoyoCardVisibility = true;
+            try
+            {
+                _yoyoClawCard.Visibility = target;
+            }
+            finally
+            {
+                _isSettingYoyoCardVisibility = false;
+            }
+
+            if (hide && !_yoyoCardHiddenLogged)
+            {
+                _yoyoCardHiddenLogged = true;
+                BridgeLog.Info("Collapsed notification-center YOYOClaw banner card (hide_yoyoclaw_banner=true).");
+            }
+            else if (!hide && _yoyoCardHiddenLogged)
+            {
+                _yoyoCardHiddenLogged = false;
+                BridgeLog.Info("Restored notification-center YOYOClaw banner card (hide_yoyoclaw_banner=false).");
+            }
+        }
+
+        private void TryResolveClipboardGroup()
+        {
+            if (_clipboardGroup != null)
+            {
+                return;
+            }
+
+            try
+            {
+                const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+                FieldInfo field = _window.GetType().GetField("groupTipsClipboard", flags);
+                if (field != null)
+                {
+                    _clipboardGroup = field.GetValue(_window) as FrameworkElement;
+                }
+
+                if (_clipboardGroup == null)
+                {
+                    _clipboardGroup = FindClipboardGroupInVisualTree(_window);
+                }
+
+                if (_clipboardGroup != null)
+                {
+                    _lastHonorClipboardVisibility = _clipboardGroup.Visibility;
+                    _clipboardGroupVisibilityDescriptor = DependencyPropertyDescriptor.FromProperty(
+                        UIElement.VisibilityProperty, _clipboardGroup.GetType());
+                    if (_clipboardGroupVisibilityDescriptor != null)
+                    {
+                        _clipboardGroupVisibilityDescriptor.AddValueChanged(_clipboardGroup, OnClipboardGroupVisibilityChanged);
+                    }
+                    DependencyObject parent = VisualTreeHelper.GetParent(_clipboardGroup);
+                    BridgeLog.Info("Located notification-center clipboard group (type=" + _clipboardGroup.GetType().FullName +
+                        " parentType=" + (parent != null ? parent.GetType().Name : "null") + " parentIsPanel=" + (parent is Panel) + ").");
+                    LogClipboardVisualTreeDiag();
+                }
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("TryResolveClipboardGroup failed: " + ex.Message);
+            }
+        }
+
+        private void LogClipboardVisualTreeDiag()
+        {
+            try
+            {
+                DependencyObject cur = _clipboardGroup;
+                Panel parentPanel = VisualTreeHelper.GetParent(_clipboardGroup) as Panel;
+                if (parentPanel != null)
+                {
+                    Grid pg = parentPanel as Grid;
+                    string kids = string.Empty;
+                    for (int i = 0; i < parentPanel.Children.Count && i < 12; i++)
+                    {
+                        FrameworkElement c = parentPanel.Children[i] as FrameworkElement;
+                        if (c == null)
+                        {
+                            continue;
+                        }
+                        string rowInfo = pg != null ? ("row=" + Grid.GetRow(c) + ",rspan=" + Grid.GetRowSpan(c)) : string.Empty;
+                        if (kids.Length > 0)
+                        {
+                            kids += " | ";
+                        }
+                        kids += c.GetType().Name + ":" + (c.Name ?? string.Empty) + " vis=" + c.Visibility + " h=" + ((int)c.ActualHeight) + " " + rowInfo;
+                    }
+                    BridgeLog.Info("Clipboard diag parent children(" + parentPanel.Children.Count + "): " + kids);
+                }
+
+                TextBlock title = FindClipboardOfficialTitle(_clipboardGroup);
+                if (title != null && parentPanel != null)
+                {
+                    try
+                    {
+                        Point tp = title.TranslatePoint(new Point(0, 0), parentPanel);
+                        Point gp = title.TranslatePoint(new Point(0, 0), _clipboardGroup);
+                        BridgeLog.Info("Clipboard diag title: text=" + title.Text + " fontSize=" + title.FontSize + " weight=" + title.FontWeight +
+                            " posInGroup=(" + gp.X.ToString("0.0") + "," + gp.Y.ToString("0.0") + ") posInPanel=(" + tp.X.ToString("0.0") + "," + tp.Y.ToString("0.0") + ")" +
+                            " actual=" + title.ActualWidth.ToString("0.0") + "x" + title.ActualHeight.ToString("0.0"));
+                        DependencyObject anc = VisualTreeHelper.GetParent(title);
+                        for (int lvl = 0; lvl < 4 && anc != null && !ReferenceEquals(anc, parentPanel); lvl++)
+                        {
+                            FrameworkElement afe = anc as FrameworkElement;
+                            if (afe != null)
+                            {
+                                BridgeLog.Info("Clipboard diag titleAnc[" + lvl + "]: " + afe.GetType().Name + ":" + (afe.Name ?? string.Empty) +
+                                    " actual=" + afe.ActualWidth.ToString("0.0") + "x" + afe.ActualHeight.ToString("0.0") +
+                                    " margin=" + afe.Margin + " align=" + afe.HorizontalAlignment + "/" + afe.VerticalAlignment);
+                            }
+                            anc = VisualTreeHelper.GetParent(anc);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                try
+                {
+                    Point gp0 = _clipboardGroup.TranslatePoint(new Point(0, 0), parentPanel);
+                    BridgeLog.Info("Clipboard diag group: posInPanel=(" + gp0.X.ToString("0.0") + "," + gp0.Y.ToString("0.0") + ") actual=" +
+                        _clipboardGroup.ActualWidth.ToString("0.0") + "x" + _clipboardGroup.ActualHeight.ToString("0.0") + " margin=" + _clipboardGroup.Margin);
+                }
+                catch
+                {
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static FrameworkElement FindClipboardGroupInVisualTree(DependencyObject root)
+        {
+            if (root == null)
+            {
+                return null;
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                FrameworkElement fe = child as FrameworkElement;
+                if (fe != null &&
+                    (string.Equals(fe.Name, "groupTipsClipboard", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(fe.GetType().FullName, "MessageCenterUI.View.Controls.GroupTipsClipboard", StringComparison.Ordinal)))
+                {
+                    return fe;
+                }
+
+                FrameworkElement nested = FindClipboardGroupInVisualTree(child);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+
+            return null;
+        }
+
+        private void OnClipboardGroupVisibilityChanged(object sender, EventArgs e)
+        {
+            if (_clipboardGroup == null || _isSettingClipboardVisibility)
+            {
+                return;
+            }
+
+            _lastHonorClipboardVisibility = _clipboardGroup.Visibility;
+            if (BridgePerfConfig.IsHideRecentClipboardEnabled() && !_clipboardUserExpanded && _clipboardGroup.Visibility != Visibility.Collapsed)
+            {
+                ApplyRecentClipboardVisibility();
+            }
+        }
+
+        private void ApplyRecentClipboardVisibility()
+        {
+            TryResolveClipboardGroup();
+            if (_clipboardGroup == null)
+            {
+                return;
+            }
+
+            bool enabled = BridgePerfConfig.IsHideRecentClipboardEnabled();
+            if (enabled)
+            {
+                EnsureClipboardFoldHeader();
+                EnsureClipboardCollapsePill();
+                EnsureClipboardOfficialTitleHook();
+                AlignClipboardHeaderClearButton();
+                Visibility target = _clipboardUserExpanded ? Visibility.Visible : Visibility.Collapsed;
+                if (_clipboardGroup.Visibility != target)
+                {
+                    _isSettingClipboardVisibility = true;
+                    try
+                    {
+                        _clipboardGroup.Visibility = target;
+                    }
+                    finally
+                    {
+                        _isSettingClipboardVisibility = false;
+                    }
+                }
+                if (_clipboardFoldHeader != null)
+                {
+                    _clipboardFoldHeader.Visibility = _clipboardUserExpanded ? Visibility.Collapsed : Visibility.Visible;
+                }
+                if (_clipboardCollapsePill != null)
+                {
+                    _clipboardCollapsePill.Visibility = _clipboardUserExpanded ? Visibility.Visible : Visibility.Collapsed;
+                }
+                if (!_clipboardFoldLogged)
+                {
+                    _clipboardFoldLogged = true;
+                    BridgeLog.Info("Folded notification-center clipboard group (hide_recent_clipboard=true, click header to expand).");
+                }
+            }
+            else
+            {
+                RemoveClipboardFoldHeader();
+                UnhookClipboardOfficialTitle();
+                Visibility target = _lastHonorClipboardVisibility;
+                if (_clipboardGroup.Visibility != target)
+                {
+                    _isSettingClipboardVisibility = true;
+                    try
+                    {
+                        _clipboardGroup.Visibility = target;
+                    }
+                    finally
+                    {
+                        _isSettingClipboardVisibility = false;
+                    }
+                }
+                if (_clipboardFoldLogged)
+                {
+                    _clipboardFoldLogged = false;
+                    BridgeLog.Info("Restored notification-center clipboard group (hide_recent_clipboard=false).");
+                }
+            }
+        }
+
+        private void EnsureClipboardFoldHeader()
+        {
+            if (_clipboardGroup == null)
+            {
+                return;
+            }
+
+            Panel panel = VisualTreeHelper.GetParent(_clipboardGroup) as Panel;
+            if (panel == null)
+            {
+                return;
+            }
+
+            if (_clipboardFoldHeader != null && ReferenceEquals(_clipboardFoldHostPanel, panel))
+            {
+                return;
+            }
+
+            RemoveClipboardFoldHeader();
+
+            Brush normalBg = new SolidColorBrush(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF));
+            Brush hoverBg = new SolidColorBrush(Color.FromArgb(0x0D, 0xFF, 0xFF, 0xFF));
+            Brush titleBrush = new SolidColorBrush(Color.FromArgb(0xF5, 0xFF, 0xFF, 0xFF));
+            Brush chipBg = new SolidColorBrush(Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF));
+            Brush chipTextBrush = new SolidColorBrush(Color.FromArgb(0xE6, 0xFF, 0xFF, 0xFF));
+
+            Border header = new Border();
+            header.Background = normalBg;
+            header.Cursor = Cursors.Hand;
+            header.Height = 24.0;
+            header.Margin = new Thickness(0, 0, 0, 2);
+            header.Padding = new Thickness(15, 0, 52, 0);
+            header.MouseEnter += delegate { header.Background = hoverBg; };
+            header.MouseLeave += delegate { header.Background = normalBg; };
+
+            Grid row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel left = new StackPanel();
+            left.Orientation = Orientation.Horizontal;
+            left.VerticalAlignment = VerticalAlignment.Center;
+
+            TextBlock title = new TextBlock();
+            title.Text = "最近剪贴板";
+            title.FontSize = 14.0;
+            title.FontWeight = FontWeights.Bold;
+            title.Foreground = titleBrush;
+            title.VerticalAlignment = VerticalAlignment.Center;
+            left.Children.Add(title);
+
+            Grid.SetColumn(left, 0);
+            row.Children.Add(left);
+
+            Brush chipHoverBg = new SolidColorBrush(Color.FromArgb(0x33, 0xFF, 0xFF, 0xFF));
+            Border chip = BuildClipboardPill("展开", false, chipBg, chipHoverBg, chipTextBrush);
+            Grid.SetColumn(chip, 1);
+            row.Children.Add(chip);
+
+            header.Child = row;
+
+            MouseButtonEventHandler handler = OnClipboardFoldHeaderClick;
+            header.MouseLeftButtonUp += handler;
+
+            CopyGridCellFromGroup(panel, header, _clipboardGroup);
+            InsertPanelChildRelativeToClipboard(panel, header, beforeGroup: true);
+
+            _clipboardFoldHeader = header;
+            _clipboardFoldHostPanel = panel;
+            _clipboardFoldClickHandler = handler;
+        }
+
+        private void EnsureClipboardCollapsePill()
+        {
+            if (_clipboardGroup == null)
+            {
+                return;
+            }
+
+            Panel panel = VisualTreeHelper.GetParent(_clipboardGroup) as Panel;
+            if (panel == null)
+            {
+                return;
+            }
+
+            if (_clipboardCollapsePill != null && ReferenceEquals(VisualTreeHelper.GetParent(_clipboardCollapsePill), panel))
+            {
+                return;
+            }
+
+            RemoveClipboardCollapsePill();
+
+            Brush normalBg = new SolidColorBrush(Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF));
+            Brush hoverBg = new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF));
+            Brush textBrush = new SolidColorBrush(Color.FromArgb(0xEB, 0xFF, 0xFF, 0xFF));
+
+            Border pill = BuildClipboardPill("收起", true, normalBg, hoverBg, textBrush);
+            pill.HorizontalAlignment = HorizontalAlignment.Right;
+            pill.VerticalAlignment = VerticalAlignment.Top;
+            pill.Margin = new Thickness(0, 0, 52, 0);
+
+            MouseButtonEventHandler handler = OnClipboardCollapsePillClick;
+            pill.MouseLeftButtonUp += handler;
+
+            CopyGridCellFromGroup(panel, pill, _clipboardGroup);
+            InsertPanelChildRelativeToClipboard(panel, pill, beforeGroup: true);
+            Panel.SetZIndex(pill, 20);
+
+            _clipboardCollapsePill = pill;
+            _clipboardCollapsePillClickHandler = handler;
+        }
+
+        private static Border BuildClipboardPill(string label, bool up, Brush normalBg, Brush hoverBg, Brush textBrush)
+        {
+            Border pill = new Border();
+            pill.CornerRadius = new CornerRadius(12);
+            pill.Background = normalBg;
+            pill.Height = 24.0;
+            pill.Padding = new Thickness(9, 0, 9, 0);
+            pill.Cursor = Cursors.Hand;
+            pill.VerticalAlignment = VerticalAlignment.Center;
+            pill.MouseEnter += delegate { pill.Background = hoverBg; };
+            pill.MouseLeave += delegate { pill.Background = normalBg; };
+
+            StackPanel sp = new StackPanel();
+            sp.Orientation = Orientation.Horizontal;
+            sp.VerticalAlignment = VerticalAlignment.Center;
+
+            TextBlock txt = new TextBlock();
+            txt.Text = label;
+            txt.FontSize = 12.0;
+            txt.Foreground = textBrush;
+            txt.VerticalAlignment = VerticalAlignment.Center;
+
+            if (up)
+            {
+                sp.Children.Add(CreateChevronPath(true, textBrush));
+                txt.Margin = new Thickness(5, 0, 0, 0);
+                sp.Children.Add(txt);
+            }
+            else
+            {
+                txt.Margin = new Thickness(0, 0, 5, 0);
+                sp.Children.Add(txt);
+                sp.Children.Add(CreateChevronPath(false, textBrush));
+            }
+
+            pill.Child = sp;
+            return pill;
+        }
+
+        private static void CopyGridCellFromGroup(Panel panel, FrameworkElement element, FrameworkElement group)
+        {
+            Grid grid = panel as Grid;
+            if (grid == null)
+            {
+                return;
+            }
+
+            Grid.SetRow(element, Grid.GetRow(group));
+            Grid.SetColumn(element, Grid.GetColumn(group));
+            Grid.SetRowSpan(element, Grid.GetRowSpan(group));
+            Grid.SetColumnSpan(element, Grid.GetColumnSpan(group));
+        }
+
+        private void InsertPanelChildRelativeToClipboard(Panel panel, FrameworkElement element, bool beforeGroup)
+        {
+            int index = panel.Children.IndexOf(_clipboardGroup);
+            if (index < 0)
+            {
+                index = beforeGroup ? panel.Children.Count : 0;
+            }
+            else if (!beforeGroup)
+            {
+                index++;
+            }
+            panel.Children.Insert(index, element);
+        }
+
+        private static System.Windows.Shapes.Path CreateChevronPath(bool up, Brush stroke)
+        {
+            System.Windows.Shapes.Path path = new System.Windows.Shapes.Path();
+            path.Data = System.Windows.Media.Geometry.Parse(up ? "M 0,4 L 4,0 L 8,4" : "M 0,0 L 4,4 L 8,0");
+            path.Stroke = stroke;
+            path.StrokeThickness = 1.5;
+            path.StrokeStartLineCap = PenLineCap.Round;
+            path.StrokeEndLineCap = PenLineCap.Round;
+            path.StrokeLineJoin = PenLineJoin.Round;
+            path.Width = 8.0;
+            path.Height = 4.0;
+            path.VerticalAlignment = VerticalAlignment.Center;
+            return path;
+        }
+
+        private void EnsureClipboardOfficialTitleHook()
+        {
+            if (_clipboardGroup == null)
+            {
+                return;
+            }
+
+            TextBlock title = FindClipboardOfficialTitle(_clipboardGroup);
+            if (title == null || ReferenceEquals(title, _clipboardOfficialTitle))
+            {
+                return;
+            }
+
+            UnhookClipboardOfficialTitle();
+            _clipboardOfficialTitle = title;
+            _clipboardOfficialTitleClickHandler = OnClipboardOfficialTitleClick;
+            title.Cursor = Cursors.Hand;
+            title.AddHandler(UIElement.MouseLeftButtonUpEvent, new MouseButtonEventHandler(_clipboardOfficialTitleClickHandler), true);
+        }
+
+        private void AlignClipboardHeaderClearButton()
+        {
+            if (_clipboardGroup == null)
+            {
+                return;
+            }
+
+            TextBlock title = _clipboardOfficialTitle != null ? _clipboardOfficialTitle : FindClipboardOfficialTitle(_clipboardGroup);
+            if (title == null)
+            {
+                return;
+            }
+
+            Button clear = null;
+            DependencyObject anc = VisualTreeHelper.GetParent(title);
+            for (int i = 0; i < 4 && anc != null; i++)
+            {
+                FrameworkElement fe = anc as FrameworkElement;
+                if (fe != null)
+                {
+                    if (fe.ActualHeight > 34.0)
+                    {
+                        break;
+                    }
+                    clear = FindButtonDescendant(fe);
+                    if (clear != null)
+                    {
+                        break;
+                    }
+                }
+                anc = VisualTreeHelper.GetParent(anc);
+            }
+
+            if (clear == null)
+            {
+                return;
+            }
+
+            TranslateTransform tt = clear.RenderTransform as TranslateTransform;
+            if (tt == null)
+            {
+                tt = new TranslateTransform();
+                clear.RenderTransform = tt;
+            }
+            if (double.IsNaN(tt.Y) || Math.Abs(tt.Y - 4.0) > 0.01)
+            {
+                tt.Y = 4.0;
+            }
+            if (!_clipboardClearAlignedLogged)
+            {
+                _clipboardClearAlignedLogged = true;
+                BridgeLog.Info("Aligned clipboard header clear button offsetY=4.0 (type=" + clear.GetType().Name + " name=" + clear.Name + ").");
+            }
+        }
+
+        private static Button FindButtonDescendant(DependencyObject root)
+        {
+            if (root == null)
+            {
+                return null;
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                Button btn = child as Button;
+                if (btn != null)
+                {
+                    return btn;
+                }
+                Button nested = FindButtonDescendant(child);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+            return null;
+        }
+
+        private void UnhookClipboardOfficialTitle()
+        {
+            if (_clipboardOfficialTitle != null && _clipboardOfficialTitleClickHandler != null)
+            {
+                try
+                {
+                    _clipboardOfficialTitle.RemoveHandler(UIElement.MouseLeftButtonUpEvent, _clipboardOfficialTitleClickHandler);
+                }
+                catch
+                {
+                }
+            }
+            _clipboardOfficialTitle = null;
+            _clipboardOfficialTitleClickHandler = null;
+        }
+
+        private static TextBlock FindClipboardOfficialTitle(DependencyObject root)
+        {
+            if (root == null)
+            {
+                return null;
+            }
+
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                TextBlock tb = child as TextBlock;
+                if (tb != null && tb.Text != null && tb.Text.Trim() == "最近剪贴板")
+                {
+                    return tb;
+                }
+                TextBlock nested = FindClipboardOfficialTitle(child);
+                if (nested != null)
+                {
+                    return nested;
+                }
+            }
+            return null;
+        }
+
+        private void OnClipboardOfficialTitleClick(object sender, MouseButtonEventArgs e)
+        {
+            if (!_clipboardUserExpanded || !BridgePerfConfig.IsHideRecentClipboardEnabled())
+            {
+                return;
+            }
+            _clipboardUserExpanded = false;
+            e.Handled = true;
+            ApplyRecentClipboardVisibility();
+            BridgeLog.Info("Clipboard group collapsed by clicking official title.");
+        }
+
+        private void OnClipboardFoldHeaderClick(object sender, MouseButtonEventArgs e)
+        {
+            _clipboardUserExpanded = true;
+            e.Handled = true;
+            ApplyRecentClipboardVisibility();
+            BridgeLog.Info("Clipboard group expanded by clicking fold header.");
+        }
+
+        private void OnClipboardCollapsePillClick(object sender, MouseButtonEventArgs e)
+        {
+            _clipboardUserExpanded = false;
+            e.Handled = true;
+            ApplyRecentClipboardVisibility();
+            BridgeLog.Info("Clipboard group collapsed by clicking collapse pill.");
+        }
+
+        private void RemoveClipboardFoldHeader()
+        {
+            if (_clipboardFoldHeader != null)
+            {
+                try
+                {
+                    if (_clipboardFoldClickHandler != null)
+                    {
+                        _clipboardFoldHeader.MouseLeftButtonUp -= _clipboardFoldClickHandler;
+                    }
+                    if (_clipboardFoldHostPanel != null)
+                    {
+                        _clipboardFoldHostPanel.Children.Remove(_clipboardFoldHeader);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            _clipboardFoldHeader = null;
+            _clipboardFoldHostPanel = null;
+            _clipboardFoldClickHandler = null;
+            RemoveClipboardCollapsePill();
+        }
+
+        private void RemoveClipboardCollapsePill()
+        {
+            if (_clipboardCollapsePill != null)
+            {
+                try
+                {
+                    if (_clipboardCollapsePillClickHandler != null)
+                    {
+                        _clipboardCollapsePill.MouseLeftButtonUp -= _clipboardCollapsePillClickHandler;
+                    }
+                    Panel parent = VisualTreeHelper.GetParent(_clipboardCollapsePill) as Panel;
+                    if (parent != null)
+                    {
+                        parent.Children.Remove(_clipboardCollapsePill);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            _clipboardCollapsePill = null;
+            _clipboardCollapsePillClickHandler = null;
+        }
+
+        internal static void NotifyDeactivated(Window w)
+        {
+            if (w == null)
+            {
+                return;
+            }
+
+            MessageCenterWindowOptimizer opt;
+            if (Attached.TryGetValue(w, out opt))
+            {
+                opt.ScheduleDeactivateHideCheck();
+            }
+        }
+
+        private void ScheduleDeactivateHideCheck()
+        {
+            try
+            {
+                Dispatcher d = _window.Dispatcher;
+                if (d == null || d.HasShutdownStarted)
+                {
+                    return;
+                }
+
+                DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Background, d)
+                {
+                    Interval = TimeSpan.FromMilliseconds(180)
+                };
+                timer.Tick += delegate
+                {
+                    timer.Stop();
+                    try
+                    {
+                        if (_window != null && _window.IsVisible)
+                        {
+                            BridgeLog.Info("Force-hiding MessageCenter window after WM_ACTIVATE(WA_INACTIVE) (still visible).");
+                            ForceHideWindowNow();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        BridgeLog.Warn("Deactivate hide check failed: " + ex.Message);
+                    }
+                };
+                timer.Start();
+            }
+            catch
+            {
+            }
+        }
+
+        private void ForceHideWindowNow()
+        {
+            try
+            {
+                object prov = _providerField != null ? _providerField.GetValue(_window) : null;
+                if (prov != null && _hideProviderMethod != null)
+                {
+                    try
+                    {
+                        _hideProviderMethod.Invoke(prov, null);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (_window.IsVisible)
+                {
+                    try
+                    {
+                        _window.Hide();
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                try
+                {
+                    _window.Opacity = 1.0;
+                }
+                catch
+                {
+                }
+
+                if (_isWindowHidingField != null)
+                {
+                    try
+                    {
+                        _isWindowHidingField.SetValue(_window, false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (_hideCompletionHandledField != null)
+                {
+                    try
+                    {
+                        _hideCompletionHandledField.SetValue(_window, false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                ResetCooldowns();
+                UnlimitProcessMemory();
+                RestartIdleTrimTimer();
+            }
+            catch (Exception ex)
+            {
+                BridgeLog.Warn("ForceHideWindowNow failed: " + ex.Message);
+            }
+        }
+
+        private static void EnsureRenderProbe()
+        {
+            if (_renderProbeHooked)
+            {
+                return;
+            }
+
+            _renderProbeHooked = true;
+            if (!string.Equals(Environment.GetEnvironmentVariable("MAGICTASKAR_TEST_RENDER_PROBE"), "1", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            try
+            {
+                CompositionTarget.Rendering += OnRenderProbeTick;
+            }
+            catch
+            {
+            }
+        }
+
+        private static void OnRenderProbeTick(object sender, EventArgs e)
+        {
+            Interlocked.Increment(ref _renderProbeFrames);
+            long now = Stopwatch.GetTimestamp();
+            long start = Interlocked.Read(ref _renderProbeWindowStart);
+            if (start == 0)
+            {
+                Interlocked.Exchange(ref _renderProbeWindowStart, now);
+                return;
+            }
+
+            double elapsedMs = (now - start) * 1000.0 / Stopwatch.Frequency;
+            if (elapsedMs < 1500.0)
+            {
+                return;
+            }
+
+            long frames = Interlocked.Exchange(ref _renderProbeFrames, 0);
+            Interlocked.Exchange(ref _renderProbeWindowStart, now);
+            if (frames <= 2)
+            {
+                return;
+            }
+
+            double fps = (frames * 1000.0) / elapsedMs;
+            BridgeLog.Info("Render probe: fps=" + fps.ToString("0.0") + " frames=" + frames + " overMs=" + ((long)elapsedMs).ToString() +
+                " mode=" + RenderOptions.ProcessRenderMode + " tier=" + (RenderCapability.Tier >> 16));
         }
 
         private void OnFastSlideOutCompleted(object sender, EventArgs e)
@@ -2466,6 +3636,7 @@ namespace MessageCenterBridge
 
         private void OnWindowIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
+            UpdateVisibleTracking();
             AttachCompHolderIfAvailable();
             ApplyLiveSettings();
             bool fast = BridgePerfConfig.IsFastNotificationEnabled();
@@ -2489,7 +3660,7 @@ namespace MessageCenterBridge
                 {
                     _idleTrimTimer.Stop();
                 }
-                UnlimitProcessMemory();
+                _window.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(UnlimitProcessMemory));
                 StopStoryboardSafely(_slideOutStoryboard);
                 if (_window.Opacity < 0.99)
                 {
@@ -2590,7 +3761,7 @@ namespace MessageCenterBridge
                 {
                     SetProcessWorkingSetSize(proc.Handle, new IntPtr(-1), new IntPtr(-1));
                 }
-                BridgeLog.Info("Soft-trimmed idle MessageCenterUI working set (fast_open_idle_memory_trim=true).");
+                BridgeLog.Info("Soft-trimmed idle MessageCenterUI working set (response_speed_optimization=true).");
             }
             catch (Exception ex)
             {
@@ -2683,6 +3854,38 @@ namespace MessageCenterBridge
         {
             _window.IsVisibleChanged -= OnWindowIsVisibleChanged;
             _window.Closed -= OnWindowClosed;
+            if (_countedAsVisible)
+            {
+                _countedAsVisible = false;
+                Interlocked.Decrement(ref _visibleOptimizerWindows);
+                ApplyConfiguredRenderMode();
+            }
+            if (_yoyoClawCard != null && _yoyoClawCardVisibilityDescriptor != null)
+            {
+                try
+                {
+                    _yoyoClawCardVisibilityDescriptor.RemoveValueChanged(_yoyoClawCard, OnYoyoClawCardVisibilityChanged);
+                }
+                catch
+                {
+                }
+                _yoyoClawCardVisibilityDescriptor = null;
+                _yoyoClawCard = null;
+            }
+            if (_clipboardGroup != null && _clipboardGroupVisibilityDescriptor != null)
+            {
+                try
+                {
+                    _clipboardGroupVisibilityDescriptor.RemoveValueChanged(_clipboardGroup, OnClipboardGroupVisibilityChanged);
+                }
+                catch
+                {
+                }
+                _clipboardGroupVisibilityDescriptor = null;
+                _clipboardGroup = null;
+            }
+            UnhookClipboardOfficialTitle();
+            RemoveClipboardFoldHeader();
             TrySetWindowCloaked(_window, false);
             if (_compHolderWindow != null)
             {

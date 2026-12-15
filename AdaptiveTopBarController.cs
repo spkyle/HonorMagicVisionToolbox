@@ -144,6 +144,7 @@ namespace TopBarAdaptiveColor
         private int _appliedBaseHeightPx;
         private int _lastAppliedWidthPx;
         private double _lastDpiScale = 1.0;
+        private string? _lastAlignLogKey;
 
         public AdaptiveTopBarController(Window topBarWindow)
         {
@@ -227,8 +228,42 @@ namespace TopBarAdaptiveColor
             _uiEnhancer = new TopBarUiEnhancer(topBarWindow);
             _windowDragController = new TopBarMaximizedWindowController(topBarWindow);
 
+            LogLayoutDiagnostics();
+
             DiagnosticLog.Info($"AdaptiveTopBarController attached to TopBarWindow (svgThemer={_svgThemer.IsAvailable}, enabled={AdaptiveSettingsStore.IsEnabled}).");
             EvaluateAndApply();
+        }
+
+        private void LogLayoutDiagnostics()
+        {
+            try
+            {
+                object? hpx = null;
+                if (_getTopBarHeightPixelsMethod != null)
+                {
+                    hpx = _getTopBarHeightPixelsMethod.Invoke(_window, null);
+                }
+                FrameworkElement? root = _rootContent ?? _window.Content as FrameworkElement;
+                string borderH = _backgroundBorder != null ? _backgroundBorder.Height.ToString() : "null";
+                double borderW = _backgroundBorder != null ? _backgroundBorder.ActualWidth : double.NaN;
+                double borderA = _backgroundBorder != null ? _backgroundBorder.ActualHeight : double.NaN;
+                string inputH = _inputRoot != null ? _inputRoot.Height.ToString() : "null";
+                double inputAH = _inputRoot != null ? _inputRoot.ActualHeight : double.NaN;
+                string rootH = root != null ? root.Height.ToString() : "null";
+                double rootAH = root != null ? root.ActualHeight : double.NaN;
+                DiagnosticLog.Info(
+                    $"TopBar layout diag: winH={_window.Height} actual={_window.ActualWidth}x{_window.ActualHeight} " +
+                    $"borderH={borderH} borderActual={borderW}x{borderA} " +
+                    $"borderVA={_backgroundBorder?.VerticalAlignment} borderMargin={_backgroundBorder?.Margin} " +
+                    $"inputRootH={inputH} inputRootActualH={inputAH} inputRootVA={_inputRoot?.VerticalAlignment} " +
+                    $"rootType={root?.GetType().Name} rootH={rootH} rootActualH={rootAH} rootVA={root?.VerticalAlignment} " +
+                    $"baseDip={_baseWindowHeightDip} getTopBarHeightPx={hpx?.ToString() ?? "null"} appBarMgr={_appBarManagerField != null} " +
+                    $"toolbarMode={GetIntField(_toolbarModeField, -99)} fixedFullHidden={GetBoolField(_fixedFullscreenHiddenField)}.");
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog.Warn($"LogLayoutDiagnostics failed: {ex.Message}");
+            }
         }
 
         private void OnAdaptiveSettingChanged(bool enabled)
@@ -720,7 +755,7 @@ namespace TopBarAdaptiveColor
 
             long now = Environment.TickCount64;
             bool inAnimationQuiet = now < _animationQuietUntilTick;
-            bool dockAnimating = DockHighRefreshRateEnhancer.IsDockMotionActive;
+            bool dockAnimating = DockMotionBoostEnhancer.IsDockMotionActive;
 
             if (!allowImmediateOffThreadSample || inAnimationQuiet || dockAnimating)
             {
@@ -1238,6 +1273,15 @@ namespace TopBarAdaptiveColor
             int neededBottomPx = Math.Max(sample.WorkTopPx, sample.MatchedFrameTopPx);
             int desiredBottomPx = Math.Clamp(neededBottomPx, baseBottomPx, baseBottomPx + maxBridgeGapPx);
             int desiredHeightPx = Math.Max(baseHeightPx, desiredBottomPx - sample.MonitorTopPx);
+
+            string alignKey = $"{baseHeightPx}|{baseBottomPx}|{sample.WorkTopPx}|{sample.MatchedFrameTopPx}|{sample.TopBarBottomPx}|{sample.TopBarWidthPx}|{desiredHeightPx}|{sample.DpiScale}";
+            if (!string.Equals(alignKey, _lastAlignLogKey, StringComparison.Ordinal))
+            {
+                _lastAlignLogKey = alignKey;
+                DiagnosticLog.Info(
+                    $"TopBar align: basePx={baseHeightPx} baseBottom={baseBottomPx} workTop={sample.WorkTopPx} frameTop={sample.MatchedFrameTopPx} " +
+                    $"barBottom={sample.TopBarBottomPx} width={sample.TopBarWidthPx} desiredH={desiredHeightPx} dpi={sample.DpiScale} gapMax={maxBridgeGapPx}.");
+            }
 
             _lastDpiScale = safeScale;
             _appliedBaseHeightPx = baseHeightPx;

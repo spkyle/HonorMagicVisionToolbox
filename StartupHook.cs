@@ -102,10 +102,17 @@ public static class StartupHook
 {
     private static Timer? _bootstrapTimer;
     private static int _hookAttached;
+    private static int _messageCenterPrewarmStarted;
+    private const string MessageCenterExePath = @"C:\Program Files\HONOR\PCManager\MessageCenterUI.exe";
 
     public static void Initialize()
     {
         TopBarAdaptiveColor.DiagnosticLog.Info("StartupHook.Initialize entered.");
+
+        if (TopBarAdaptiveColor.AdaptiveSettingsStore.IsFastNotificationResponseEnabled)
+        {
+            _ = System.Threading.Tasks.Task.Run(PrewarmMessageCenterEarly);
+        }
 
         if ((TopBarAdaptiveColor.AdaptiveSettingsStore.IsFastSettingsResponseEnabled ||
              TopBarAdaptiveColor.AdaptiveSettingsStore.IsFastNotificationResponseEnabled) &&
@@ -118,6 +125,41 @@ public static class StartupHook
         // Poll lightly until HostApp has loaded PresentationFramework and MagicTaskbar.TopBar.
         // Avoid touching any WPF type before PresentationFramework is loaded by the host.
         _bootstrapTimer = new Timer(_ => TryAttachWhenReady(), null, 100, 150);
+    }
+
+    private static void PrewarmMessageCenterEarly()
+    {
+        if (Interlocked.Exchange(ref _messageCenterPrewarmStarted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!File.Exists(MessageCenterExePath))
+            {
+                return;
+            }
+
+            if (System.Diagnostics.Process.GetProcessesByName("MessageCenterUI").Length > 0)
+            {
+                return;
+            }
+
+            long unixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                MessageCenterExePath,
+                $"\"magictaskbar-ui.exe\" {unixMs} /n")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            TopBarAdaptiveColor.DiagnosticLog.Info("Pre-warmed MessageCenterUI.exe at StartupHook with /n silent flag.");
+        }
+        catch (Exception ex)
+        {
+            TopBarAdaptiveColor.DiagnosticLog.Warn($"StartupHook MessageCenterUI pre-warm skipped: {ex.Message}");
+        }
     }
 
     private static void TryAttachWhenReady()

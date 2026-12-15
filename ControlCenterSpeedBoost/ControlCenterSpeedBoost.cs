@@ -22,7 +22,7 @@ namespace ControlCenterSpeedBoost
 {
     /// <summary>
     /// Loaded into ControlCenterTrayUI.exe (.NET Framework 4.8) via ControlCenterTrayUI.exe.config
-    /// AppDomainManager. Watches %APPDATA%\taskbarAndAIbar\adaptive-topbar.json ("fast_settings_response")
+    /// AppDomainManager. Watches %APPDATA%\taskbarAndAIbar\adaptive-topbar.json ("response_speed_optimization")
     /// and eliminates AiDesktopMainWindow show/hide stalls & early-backdrop-hide flicker.
     /// </summary>
     public sealed class ControlCenterDomainManager : AppDomainManager
@@ -205,10 +205,18 @@ namespace ControlCenterSpeedBoost
         private bool _isPreWarmed;
         private bool _isPreWarming;
         private bool _insidePreWarmShow;
+        private static int _visibleOptimizerWindows;
+        private bool _countedAsVisible;
         private bool _preWarmCloakFailed;
         private bool _preWarmPrevShowActivated = true;
         private double _preWarmPrevOpacity = 1.0;
-        private bool _windowFrameRendered;
+        private bool _unlimitMemoryQueued;
+        private const int RenderWarmDurationMs = 15000;
+        private static readonly uint PreArmWindowMessage = RegisterWindowMessageW("MagicToolbox.ControlCenterPreArm");
+        private static int _renderWarmUntilTick;
+        private static volatile bool _renderWarmArmed;
+        private readonly DispatcherTimer _renderWarmTimer;
+        private bool _preArmHookInstalled;
         private FileSystemWatcher _configWatcher;
 
         private ControlCenterWindowOptimizer(Window window)
@@ -278,6 +286,12 @@ namespace ControlCenterSpeedBoost
             };
             _preWarmFinishTimer.Tick += OnPreWarmFinishTick;
 
+            _renderWarmTimer = new DispatcherTimer(DispatcherPriority.Background, _window.Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(RenderWarmDurationMs)
+            };
+            _renderWarmTimer.Tick += OnRenderWarmTimerTick;
+
             _idleTrimTimer = new DispatcherTimer(DispatcherPriority.Background, _window.Dispatcher)
             {
                 Interval = TimeSpan.FromMilliseconds(BoostConfig.GetIdleTrimDelayMs(DefaultIdleTrimDelayMs))
@@ -287,6 +301,8 @@ namespace ControlCenterSpeedBoost
             _window.SourceInitialized += OnWindowSourceInitialized;
             _window.IsVisibleChanged += OnWindowIsVisibleChanged;
             _window.Closed += OnWindowClosed;
+            EnsurePreArmHook();
+            UpdateVisibleTracking();
 
             AttachCompHolderIfAvailable();
             StartConfigWatcher();
@@ -413,6 +429,7 @@ namespace ControlCenterSpeedBoost
 
         private void OnWindowSourceInitialized(object sender, EventArgs e)
         {
+            EnsurePreArmHook();
             if (_isPreWarming)
             {
                 if (!TrySetWindowCloaked(_window, true))
@@ -439,8 +456,10 @@ namespace ControlCenterSpeedBoost
         {
             try
             {
-                _window.Left = -32000;
-                _window.Top = -32000;
+                double margin = 4000.0;
+                _window.WindowStartupLocation = WindowStartupLocation.Manual;
+                _window.Left = SystemParameters.VirtualScreenLeft - margin;
+                _window.Top = SystemParameters.VirtualScreenTop - margin;
                 _window.Opacity = 0.0;
                 if (_compHolderWindow != null)
                 {
@@ -669,7 +688,6 @@ namespace ControlCenterSpeedBoost
                     BoostLog.Warn("DWMWA_CLOAK unsupported during pre-warm; used off-screen Opacity=0 fallback.");
                 }
                 _isPreWarming = false;
-                _windowFrameRendered = false;
                 BoostLog.Info("Pre-warmed AiDesktopMainWindow, plugins & CompositionAcrylic surface cleanly.");
                 ScheduleIdleTrimIfEnabled();
             }
@@ -750,7 +768,7 @@ namespace ControlCenterSpeedBoost
             if (e.NewValue is bool && (bool)e.NewValue)
             {
                 EnsureShowReadyOpacity();
-                if (!_window.IsVisible || !_windowFrameRendered || _deferredRefreshQueued)
+                if (!_window.IsVisible)
                 {
                     // Prevent the acrylic backdrop window from appearing a frame ahead of MainWindow buttons.
                     TrySetWindowCloaked(_compHolderWindow, true);
@@ -761,7 +779,6 @@ namespace ControlCenterSpeedBoost
 
             if (e.NewValue is bool && !(bool)e.NewValue)
             {
-                _windowFrameRendered = false;
                 _compHolderUncloakQueued = false;
                 // Hide main window before resetting opacity so the next open never shows a transparent
                 // frame over the blur backdrop while waiting for VisibilityChanged to restore Opacity.
@@ -790,6 +807,8 @@ namespace ControlCenterSpeedBoost
 
         private void OnWindowIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
+            UpdateVisibleTracking();
+            ApplyConfiguredRenderMode();
             if (_insidePreWarmShow)
             {
                 return;
@@ -806,32 +825,25 @@ namespace ControlCenterSpeedBoost
                 _idleTrimTimer.Stop();
                 if (fast)
                 {
-                    UnlimitProcessMemory();
                     StopStoryboardSafely(_hideStoryboard);
                 }
                 EnsureShowReadyOpacity();
 
-                if (fast && (!_windowFrameRendered || _deferredRefreshQueued))
-                {
-                    TrySetWindowCloaked(_window, true);
-                    if (_compHolderWindow != null)
-                    {
-                        TrySetWindowCloaked(_compHolderWindow, true);
-                    }
-                    ScheduleCompHolderUncloakAfterRender();
-                }
-                else
+                if (fast)
                 {
                     TrySetWindowCloaked(_window, false);
-                    if (fast && _compHolderWindow != null)
+                    if (_compHolderWindow != null)
                     {
                         TrySetWindowCloaked(_compHolderWindow, false);
                     }
                 }
+                else
+                {
+                    TrySetWindowCloaked(_window, false);
+                }
             }
             else if (e.NewValue is bool && !(bool)e.NewValue)
             {
-                _windowFrameRendered = false;
                 _compHolderUncloakQueued = false;
                 TrySetWindowCloaked(_window, false);
                 TrySetWindowCloaked(_compHolderWindow, false);
@@ -901,9 +913,24 @@ namespace ControlCenterSpeedBoost
                 // Ignore if field layout differs.
             }
 
-            UnlimitProcessMemory();
+            ScheduleUnlimitProcessMemory();
             SyncBeforeShowInterceptor();
             ScheduleIdleTrimIfEnabled();
+        }
+
+        private void ScheduleUnlimitProcessMemory()
+        {
+            if (_unlimitMemoryQueued || _window.Dispatcher == null || _window.Dispatcher.HasShutdownStarted)
+            {
+                return;
+            }
+
+            _unlimitMemoryQueued = true;
+            _window.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                _unlimitMemoryQueued = false;
+                UnlimitProcessMemory();
+            }));
         }
 
         private void UnlimitProcessMemory()
@@ -922,13 +949,122 @@ namespace ControlCenterSpeedBoost
             }
         }
 
+        private void UpdateVisibleTracking()
+        {
+            bool visible = _window != null && _window.IsVisible;
+            if (visible == _countedAsVisible)
+            {
+                return;
+            }
+
+            _countedAsVisible = visible;
+            if (visible)
+            {
+                Interlocked.Increment(ref _visibleOptimizerWindows);
+            }
+            else
+            {
+                Interlocked.Decrement(ref _visibleOptimizerWindows);
+            }
+        }
+
+        private void EnsurePreArmHook()
+        {
+            if (_preArmHookInstalled)
+            {
+                return;
+            }
+
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(_window).Handle;
+                if (hwnd == IntPtr.Zero)
+                {
+                    return;
+                }
+
+                HwndSource source = HwndSource.FromHwnd(hwnd);
+                if (source == null)
+                {
+                    return;
+                }
+
+                source.AddHook(PreArmWndProc);
+                _preArmHookInstalled = true;
+            }
+            catch (Exception ex)
+            {
+                BoostLog.Warn("EnsurePreArmHook failed: " + ex.Message);
+            }
+        }
+
+        private IntPtr PreArmWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (PreArmWindowMessage != 0 && (uint)msg == PreArmWindowMessage)
+            {
+                ArmRenderWarm();
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+
+        private void ArmRenderWarm()
+        {
+            if (!BoostConfig.IsFastResponseEnabled())
+            {
+                return;
+            }
+
+            bool wasArmed = _renderWarmArmed;
+            _renderWarmUntilTick = Environment.TickCount;
+            _renderWarmArmed = true;
+            _renderWarmTimer.Stop();
+            _renderWarmTimer.Start();
+            if (!wasArmed)
+            {
+                ApplyConfiguredRenderMode();
+                BoostLog.Info("Pre-armed ControlCenter hardware rendering for instant open.");
+            }
+        }
+
+        private void OnRenderWarmTimerTick(object sender, EventArgs e)
+        {
+            _renderWarmTimer.Stop();
+            _renderWarmArmed = false;
+            ApplyConfiguredRenderMode();
+        }
+
+        private static bool IsRenderWarmActive()
+        {
+            if (!_renderWarmArmed)
+            {
+                return false;
+            }
+
+            uint elapsed = unchecked((uint)Environment.TickCount - (uint)_renderWarmUntilTick);
+            if (elapsed < RenderWarmDurationMs)
+            {
+                return true;
+            }
+
+            _renderWarmArmed = false;
+            return false;
+        }
+
         internal static void ApplyConfiguredRenderMode()
         {
             try
             {
-                RenderMode desired = (BoostConfig.IsFastResponseEnabled() && BoostConfig.IsSoftwareRenderingEnabled())
-                    ? RenderMode.SoftwareOnly
-                    : RenderMode.Default;
+                // While fast response is enabled keep hardware acceleration permanently so the first click
+                // after boot/restart never pays the ~300ms SoftwareOnly -> Default render-target rebuild penalty.
+                // When fast response is off, still honor the hidden software-rendering memory option.
+                RenderMode desired = RenderMode.Default;
+                if (!BoostConfig.IsFastResponseEnabled() && BoostConfig.IsSoftwareRenderingEnabled())
+                {
+                    desired = Volatile.Read(ref _visibleOptimizerWindows) > 0
+                        ? RenderMode.Default
+                        : RenderMode.SoftwareOnly;
+                }
                 if (RenderOptions.ProcessRenderMode != desired)
                 {
                     RenderOptions.ProcessRenderMode = desired;
@@ -1002,7 +1138,7 @@ namespace ControlCenterSpeedBoost
                 {
                     SetProcessWorkingSetSize(proc.Handle, new IntPtr(-1), new IntPtr(-1));
                 }
-                BoostLog.Info("Soft-trimmed idle ControlCenterTrayUI working set (fast_open_idle_memory_trim=true).");
+                BoostLog.Info("Soft-trimmed idle ControlCenterTrayUI working set (response_speed_optimization=true).");
             }
             catch (Exception ex)
             {
@@ -1221,9 +1357,10 @@ namespace ControlCenterSpeedBoost
             }
 
             // Once pre-warmed/initialized, never stall ShowWindow() with 300-500ms synchronous WLAN/dGPU queries.
-            // Open immediately on frame 1 using existing warm cards, then refresh subscribers on Loaded/Background.
+            // Open immediately on frame 1 using existing warm cards, then refresh subscribers in background after paint.
             if (!_hasInitialBeforeShow)
             {
+                var initWatch = Stopwatch.StartNew();
                 _isRunningBeforeShow = true;
                 try
                 {
@@ -1237,6 +1374,11 @@ namespace ControlCenterSpeedBoost
                 {
                     _isRunningBeforeShow = false;
                     EnsureShowReadyOpacity();
+                    initWatch.Stop();
+                    if (initWatch.ElapsedMilliseconds >= 20)
+                    {
+                        BoostLog.Info("Initial BeforeUIShow refresh took " + initWatch.ElapsedMilliseconds + "ms.");
+                    }
                 }
                 return;
             }
@@ -1254,7 +1396,7 @@ namespace ControlCenterSpeedBoost
             }
 
             _deferredRefreshQueued = true;
-            _window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            _window.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(delegate
             {
                 _deferredRefreshQueued = false;
                 if (!BoostConfig.IsFastResponseEnabled() || _wrappedSubscribers == null || _isRunningBeforeShow)
@@ -1266,6 +1408,7 @@ namespace ControlCenterSpeedBoost
                     return;
                 }
 
+                var refreshWatch = Stopwatch.StartNew();
                 _isRunningBeforeShow = true;
                 try
                 {
@@ -1276,6 +1419,11 @@ namespace ControlCenterSpeedBoost
                 finally
                 {
                     _isRunningBeforeShow = false;
+                    refreshWatch.Stop();
+                    if (refreshWatch.ElapsedMilliseconds >= 20)
+                    {
+                        BoostLog.Info("Deferred BeforeUIShow refresh took " + refreshWatch.ElapsedMilliseconds + "ms.");
+                    }
                     if (_window.IsVisible && !_isPreWarming)
                     {
                         ScheduleCompHolderUncloakAfterRender();
@@ -1286,7 +1434,7 @@ namespace ControlCenterSpeedBoost
 
         private void ScheduleCompHolderUncloakAfterRender()
         {
-            if (_compHolderUncloakQueued || _deferredRefreshQueued || _window.Dispatcher == null || _window.Dispatcher.HasShutdownStarted)
+            if (_compHolderUncloakQueued || _window.Dispatcher == null || _window.Dispatcher.HasShutdownStarted)
             {
                 return;
             }
@@ -1297,7 +1445,6 @@ namespace ControlCenterSpeedBoost
                 _compHolderUncloakQueued = false;
                 if (!_isPreWarming && _window.IsVisible)
                 {
-                    _windowFrameRendered = true;
                     TrySetWindowCloaked(_window, false);
                     TrySetWindowCloaked(_compHolderWindow, false);
                 }
@@ -1369,6 +1516,7 @@ namespace ControlCenterSpeedBoost
                     }
                 }
 
+                var subWatch = Stopwatch.StartNew();
                 try
                 {
                     d.DynamicInvoke();
@@ -1381,6 +1529,18 @@ namespace ControlCenterSpeedBoost
                 catch (Exception ex)
                 {
                     BoostLog.Warn("Wrapped BeforeUIShow handler threw: " + ex);
+                }
+                finally
+                {
+                    subWatch.Stop();
+                    if (subWatch.ElapsedMilliseconds >= 15 && !_isPreWarming)
+                    {
+                        MethodInfo mi = d.Method;
+                        string targetName = mi != null && mi.DeclaringType != null
+                            ? mi.DeclaringType.FullName + "." + mi.Name
+                            : "unknown";
+                        BoostLog.Info("BeforeUIShow subscriber " + targetName + " took " + subWatch.ElapsedMilliseconds + "ms.");
+                    }
                 }
             }
         }
@@ -1451,6 +1611,12 @@ namespace ControlCenterSpeedBoost
             _window.SourceInitialized -= OnWindowSourceInitialized;
             _window.IsVisibleChanged -= OnWindowIsVisibleChanged;
             _window.Closed -= OnWindowClosed;
+            if (_countedAsVisible)
+            {
+                _countedAsVisible = false;
+                Interlocked.Decrement(ref _visibleOptimizerWindows);
+                ApplyConfiguredRenderMode();
+            }
             TrySetWindowCloaked(_window, false);
             if (_compHolderWindow != null)
             {
@@ -1482,6 +1648,9 @@ namespace ControlCenterSpeedBoost
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint RegisterWindowMessageW(string lpString);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
@@ -1504,6 +1673,10 @@ namespace ControlCenterSpeedBoost
 
         private static readonly Regex IdleTrimRegex = new Regex(
             "\"fast_open_idle_memory_trim\"\\s*:\\s*(true|false)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex ResponseSpeedOptimizationRegex = new Regex(
+            "\"response_speed_optimization\"\\s*:\\s*(true|false)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static readonly object Sync = new object();
@@ -1568,6 +1741,16 @@ namespace ControlCenterSpeedBoost
             return string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
         }
 
+        private static bool ParseFlagWithFallback(string text, Regex primary, Regex legacy, bool defaultValue)
+        {
+            Match m = primary.Match(text);
+            if (m.Success)
+            {
+                return string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            return ParseFlag(text, legacy, defaultValue);
+        }
+
         private static void EnsureLoaded()
         {
             try
@@ -1593,9 +1776,9 @@ namespace ControlCenterSpeedBoost
                     }
 
                     string text = File.ReadAllText(ConfigPath, Encoding.UTF8);
-                    _cachedEnabled = ParseFlag(text, FastSettingRegex, true);
-                    _cachedSoftwareRendering = ParseFlag(text, SoftwareRenderingRegex, true);
-                    _cachedIdleTrim = ParseFlag(text, IdleTrimRegex, true);
+                    _cachedEnabled = ParseFlagWithFallback(text, ResponseSpeedOptimizationRegex, FastSettingRegex, true);
+                    _cachedSoftwareRendering = ParseFlagWithFallback(text, ResponseSpeedOptimizationRegex, SoftwareRenderingRegex, true);
+                    _cachedIdleTrim = ParseFlagWithFallback(text, ResponseSpeedOptimizationRegex, IdleTrimRegex, true);
                     _lastWriteUtc = mtime;
                 }
             }
