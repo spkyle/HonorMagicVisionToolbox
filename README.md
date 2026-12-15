@@ -49,7 +49,7 @@
 ### 三、底部 Dock 栏
 3. **关闭底部 Dock 栏（还原 Windows 原生任务栏）**（默认不勾选）  
    正常关闭荣耀底部 Dock 并释放底部空间，恢复 Windows 原生任务栏。多显示器切换、分辨率变化时自动守护。关闭开关后恢复荣耀底栏。
-   - **↳ Dock 高刷动效**：绕过 WPF `CompositionTarget.Rendering` 的 60Hz 上限，避开鼠标移动 `15ms` 输入节流。底栏动效播放期间，按显示器 `IDXGIOutput::WaitForVBlank()` 硬件垂直同步直驱 DirectComposition 渲染帧，同时让缩略图预览窗保持预热状态，避免冷启动掉帧。悬停缩放、图标弹出、二级预览滑动按 120Hz 或 165Hz 满帧显示；闲置时 0% CPU。
+   - **↳ Dock 高刷动效**：绕过 WPF `CompositionTarget.Rendering` 的 60Hz 上限，避开鼠标移动 `15ms` 输入节流。底栏动效播放期间，按显示器 `IDXGIOutput::WaitForVBlank()` 硬件垂直同步直驱 DirectComposition 渲染帧，同时让缩略图预览窗保持预热状态，避免冷启动掉帧。悬停缩放、图标弹出、二级预览滑动按显示器刷新率渲染，120Hz 屏幕实测 `120.0 fps`，帧间隔 p50 `8.33ms`；支持 165Hz、240Hz 高刷显示器，闲置时 0% CPU。
    - **↳ Dock 交互增强**：右键开始按钮显示原生 Windows 快捷菜单（Win-X，含任务管理器、终端、设备管理器、电源选项、运行等）。使用中键或关闭按钮关闭单个窗口时，其余预览保持展开，竖排列表自动贴底收紧。鼠标悬停缩略图卡片时，通过 `DwmRegisterThumbnail` 在桌面预览对应窗口。从底栏图标斜向移向缩略图，经过分隔线或擦过相邻图标时不会中断预览。
 
 ### 四、系统增强

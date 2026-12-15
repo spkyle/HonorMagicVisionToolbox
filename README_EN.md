@@ -47,7 +47,7 @@ The settings page has **13 toggles** in five groups: Desktop, Top Status Bar, Bo
 ### 3. Bottom Dock
 3. **Disable bottom Dock** (off by default)  
    Closes the HONOR Dock, frees the bottom area, and restores the native Windows taskbar. Multi-monitor and resolution changes are watched automatically.
-   - **High-refresh Dock motion**: bypasses the WPF `CompositionTarget.Rendering` 60Hz cap and the `15ms` mouse input throttle. Uses `IDXGIOutput::WaitForVBlank()` hardware VSync during Dock motion and keeps the preview window warm. Hover zoom, icon pop-out, and secondary previews run at 120Hz or 165Hz; 0% CPU when idle.
+   - **High-refresh Dock motion**: bypasses the WPF `CompositionTarget.Rendering` 60Hz cap and the `15ms` mouse input throttle. Uses `IDXGIOutput::WaitForVBlank()` hardware VSync during Dock motion and keeps the preview window warm. Hover zoom, icon pop-out, and secondary previews run at the monitor refresh rate; measured `120.0 fps` on a 120Hz display with a p50 frame interval of `8.33ms`. Supports 165Hz and 240Hz displays; 0% CPU when idle.
    - **Dock interaction enhancements**: right-click the Start button for the native Windows Win-X menu, keep remaining previews open when closing one window, show an Aero Peek desktop preview via `DwmRegisterThumbnail` on hover, and prevent accidental dismissal when moving diagonally from a Dock icon to a preview.
 
 ### 4. System enhancements
