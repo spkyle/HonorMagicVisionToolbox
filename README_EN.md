@@ -1,8 +1,8 @@
 # Magic Vision Toolbox (HonorMagicVisionToolbox)
 
-> **Compatibility notice: v1.1.0 works only with Magic Vision 10.0.0.63 (C233HONORSP3, .NET 8). If you are on an older Magic Vision version, stay on v1.0.2.**
+> **Compatibility notice: v1.1.0 supports Magic Vision 10.0.0.63 (C233HONORSP3, .NET 8) only. For older Magic Vision versions, please continue using v1.0.2.**
 
-A runtime enhancement toolbox for HONOR Magic Vision on HONOR laptops. It adds quality-of-life features and fixes a few rough edges in the stock UI, covering the top status bar, bottom Dock, Control Center, Notification Center, and force touchpad.
+A runtime enhancement toolbox for HONOR Magic Vision on HONOR laptops. It provides feature enhancements and interface fixes for the top status bar, bottom Dock, Control Center, Notification Center, and force touchpad.
 
 - Repository: https://github.com/spkyle/HonorMagicVisionToolbox
 - Releases: https://github.com/spkyle/HonorMagicVisionToolbox/releases/latest
@@ -42,7 +42,7 @@ The settings page has **13 toggles** in five groups: Desktop, Top Status Bar, Bo
    Closes the HONOR top bar and frees the top work area so maximized windows can fill the screen. While it is off, you can reopen settings or restore the bar with **`Ctrl + Alt + M`**, the Dock icon right-click menu, or the **Magic Vision Toolbox** system tray icon.
    - **Top bar appearance fixes**: adaptive color sampled asynchronously in the background with window-handle caching, ITU-R BT.709 contrast adjustment for text and SVG icons, and screen-recorder overlay filtering. Also covers the maximize seam fix and keeps top bar popups inside the monitor.
    - **Top bar interaction enhancements**: drag the blank top bar area over `6 DIP` to restore and move a maximized window, double-click to maximize or restore, drag hidden tray icons out of `^` to pin them or drag them back, and get native tray menus on right-click. High-integrity windows are restored via `WM_SYSCOMMAND`.
-   - **Mirror unread alerts to Notification Center** (separate toggle): turns unread alerts from WeChat, Feishu, DingTalk, QQ, and similar apps into cards in Notification Center. The bell turns red (`#ED3D37`) and gives a small shake about every 2 seconds. Clicking a card brings the app forward, including WeChat 4.x minimized to tray.
+   - **Mirror unread alerts to Notification Center** (separate toggle): turns unread alerts from WeChat, Feishu, DingTalk, QQ, and similar apps into cards in Notification Center. The bell turns red (`#ED3D37`) and gives a small shake about every 2 seconds. Clicking a card brings the original app window to the foreground, including WeChat 4.x minimized to tray.
 
 ### 3. Bottom Dock
 3. **Disable bottom Dock** (off by default)  
