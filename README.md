@@ -11,7 +11,6 @@
 - 发行版本：https://github.com/spkyle/HonorMagicVisionToolbox/releases/latest
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
 - English README: [README_EN.md](README_EN.md)
-- 开发说明：[AGENTS.md](AGENTS.md)
 
 本工具通过两条 .NET 官方扩展机制在进程启动时按需加载：顶部栏、Dock 使用 .NET 8 的 `STARTUP_HOOKS`；控制中心、通知中心使用 .NET Framework 4.8 的 `AppDomainManager`。不修改官方程序集，不更改数字签名。全部功能可在 **Magic 视界设置 →「Magic 视界工具箱」** 中单独开关或卸载。
 
