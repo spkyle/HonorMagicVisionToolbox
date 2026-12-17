@@ -4,6 +4,8 @@
 
 > **Compatibility notice: v1.1.0 supports Magic Vision 10.0.0.63 (C233HONORSP3, .NET 8) only. For older Magic Vision versions, please continue using v1.0.2.**
 
+> **Service update notice (2026-12-17):** This morning's HONOR service update replaced the `NotifControlUI` component and caused two issues: 1. The update removed the Control Center injection files (`ControlCenterSpeedBoost.dll`, `ControlCenterTrayUI.exe.config`), disabling Control Center acceleration. Run **`一键安装.bat`** again to restore the plugin files and restart Control Center. 2. The official Notification Center currently shows the old notification-only window, which has no Recent Clipboard control, so the clipboard folding toggle has no visible effect until the official new Notification Center window returns.
+
 A runtime enhancement toolbox for HONOR Magic Vision on HONOR laptops. It provides feature enhancements and interface fixes for the top status bar, bottom Dock, Control Center, Notification Center, and force touchpad.
 
 - Repository: https://github.com/spkyle/HonorMagicVisionToolbox

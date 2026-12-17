@@ -5,6 +5,8 @@
 > **兼容性提示：v1.1.0 仅支持 Magic 视界 10.0.0.63（C233HONORSP3，.NET 8）。旧版本 Magic 视界请继续使用 v1.0.2。**  
 > **Compatibility notice: v1.1.0 supports Magic Vision 10.0.0.63 (C233HONORSP3, .NET 8) only. For older Magic Vision versions, please continue using v1.0.2.**
 
+> **2026-12-17 服务更新提示：** 今天上午荣耀服务更新了 `NotifControlUI` 组件，导致两个现象：1. 更新清除了控制中心的插件注入文件（`ControlCenterSpeedBoost.dll`、`ControlCenterTrayUI.exe.config`），控制中心加速失效；请重新运行 **`一键安装.bat`** 恢复插件文件并重启控制中心。2. 官方通知中心当前显示旧版纯通知窗口，没有“最近剪贴板”等控件，相关折叠开关暂时没有可作用的对象；待官方切回新版通知中心后会自动恢复。
+
 面向荣耀笔记本 Magic 视界的运行时增强工具，提供顶部状态栏、底部 Dock、控制中心、通知中心、压力触控板相关的功能增强和界面问题修复。
 
 - 项目仓库：https://github.com/spkyle/HonorMagicVisionToolbox
